@@ -20,6 +20,7 @@ import android.os.SystemClock
 import androidx.annotation.CheckResult
 import androidx.annotation.VisibleForTesting
 import com.google.protobuf.ByteString
+import com.google.protobuf.InvalidProtocolBufferException
 import com.vdurmont.semver4j.Semver
 import io.livekit.android.ConnectOptions
 import io.livekit.android.RoomOptions
@@ -29,6 +30,10 @@ import io.livekit.android.e2ee.E2EEManager
 import io.livekit.android.e2ee.EncryptedPacket
 import io.livekit.android.events.DisconnectReason
 import io.livekit.android.events.convert
+import io.livekit.android.room.datatrack.DataTrackPublishException
+import io.livekit.android.room.datatrack.DataTrackPublisherChannel
+import io.livekit.android.room.datatrack.IncomingDataTrackManager
+import io.livekit.android.room.datatrack.OutgoingDataTrackManager
 import io.livekit.android.room.network.DefaultReconnectPolicy
 import io.livekit.android.room.network.ReconnectContext
 import io.livekit.android.room.network.ReconnectPolicy
@@ -36,8 +41,6 @@ import io.livekit.android.room.participant.Participant
 import io.livekit.android.room.participant.ParticipantTrackPermission
 import io.livekit.android.room.track.TrackException
 import io.livekit.android.room.util.MediaConstraintKeys
-import io.livekit.android.room.util.createAnswer
-import io.livekit.android.room.util.setLocalDescription
 import io.livekit.android.room.util.waitUntilConnected
 import io.livekit.android.util.CloseableCoroutineScope
 import io.livekit.android.util.Either
@@ -46,6 +49,7 @@ import io.livekit.android.util.LKLog
 import io.livekit.android.util.TTLMap
 import io.livekit.android.util.flow
 import io.livekit.android.util.flowDelegate
+import io.livekit.android.util.isRight
 import io.livekit.android.util.nullSafe
 import io.livekit.android.util.rethrowIfCancellationSignal
 import io.livekit.android.util.withCheckLock
@@ -55,7 +59,6 @@ import io.livekit.android.webrtc.DataPacketBuffer
 import io.livekit.android.webrtc.DataPacketItem
 import io.livekit.android.webrtc.RTCStatsGetter
 import io.livekit.android.webrtc.copy
-import io.livekit.android.webrtc.ensureStereoOpus
 import io.livekit.android.webrtc.isConnected
 import io.livekit.android.webrtc.isDisconnected
 import io.livekit.android.webrtc.peerconnection.RTCThreadToken
@@ -68,7 +71,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -102,6 +104,7 @@ import javax.inject.Inject
 import javax.inject.Named
 import javax.inject.Singleton
 import kotlin.coroutines.Continuation
+import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.time.Duration.Companion.milliseconds
@@ -120,8 +123,16 @@ internal constructor(
     private val ioDispatcher: CoroutineDispatcher,
     private val rtcThreadToken: RTCThreadToken,
     private val dataPacketCryptorFactory: DataPacketCryptorManager.Factory,
+    private val outgoingDataTrackManager: OutgoingDataTrackManager,
+    private val incomingDataTrackManager: IncomingDataTrackManager,
 ) : SignalClient.Listener {
     internal var listener: Listener? = null
+
+    /**
+     * When the current connection attempt began, taken at the top of [joinImpl]. Cleared once the
+     * primary transport connects, so the attempt is timed exactly once.
+     */
+    private var connectStartedAtMs: Long? = null
 
     /**
      * Reflects the combined connection state of SignalClient and primary PeerConnection.
@@ -135,6 +146,9 @@ internal constructor(
         when (newVal) {
             ConnectionState.CONNECTED -> {
                 signalSessionState = SignalSessionState(ended = false)
+                if (oldVal != ConnectionState.RESUMING) {
+                    recordConnectionSetupTime()
+                }
                 if (oldVal == ConnectionState.DISCONNECTED || oldVal == ConnectionState.CONNECTING) {
                     LKLog.d { "primary ICE connected" }
                     listener?.onEngineConnected()
@@ -185,6 +199,7 @@ internal constructor(
     private var connectOptions: ConnectOptions? = null
     private var lastRoomOptions: RoomOptions? = null
     private var participantSid: String? = null
+    private var localParticipantIdentity: String? = null
 
     internal val serverVersion: Semver?
         get() = client.serverVersion
@@ -192,16 +207,22 @@ internal constructor(
     internal val serverInfo: ServerInfo?
         get() = client.serverInfo
 
-    private val publisherObserver = PublisherTransportObserver(this, client, rtcThreadToken)
+    private var publisherObserver: PublisherTransportObserver? = null
     private val subscriberObserver = SubscriberTransportObserver(this, client, rtcThreadToken)
 
-    internal var publisher: PeerConnectionTransport? = null
-    private var subscriber: PeerConnectionTransport? = null
+    // Publisher created ahead of a single peer connection join so its offer rides in the /rtc/v1
+    // request. configure adopts it into the transport and clears it; until then close disposes
+    // it, as does the next join.
+    private var earlyPublisher: PeerConnectionTransport? = null
+    private var earlyPublisherObserver: DuplexTransportObserver? = null
 
+    internal var transport: Transport? = null
     private var reliableDataChannel: DataChannel? = null
     private var reliableDataChannelSub: DataChannel? = null
     private var lossyDataChannel: DataChannel? = null
     private var lossyDataChannelSub: DataChannel? = null
+    private var dataTrackDataChannelSub: DataChannel? = null
+    private val dataTrackPublisherChannel = DataTrackPublisherChannel(rtcThreadToken)
     private var reliableDataChannelManager: DataChannelManager? = null
     private var reliableBufferedAmountJob: Job? = null
     private var reliableDataChannelSubManager: DataChannelManager? = null
@@ -258,30 +279,107 @@ internal constructor(
         return joinImpl(url, token, options, roomOptions)
     }
 
+    /**
+     * Hands the time from the start of [joinImpl] to the primary transport connecting to the
+     * publisher, which lowers the start bitrate hint for a slow connection. Runs for the initial
+     * join and for a full reconnect, which both go through [joinImpl] and build a new publisher;
+     * a resume keeps its peer connections and their estimator, so it never records one. The
+     * publisher also knows when the attempt began, so a video offer created before this fires
+     * (an app publishing as soon as the join completes) uses the time elapsed so far.
+     */
+    private fun recordConnectionSetupTime() {
+        val startedAtMs = connectStartedAtMs ?: return
+        connectStartedAtMs = null
+        val setupTime = (SystemClock.elapsedRealtime() - startedAtMs).milliseconds
+        LKLog.i { "connection setup took ${setupTime.inWholeMilliseconds} ms" }
+        transport?.publisher?.setConnectionSetupTime(setupTime)
+    }
+
     suspend fun joinImpl(
         url: String,
         token: String,
         options: ConnectOptions,
         roomOptions: RoomOptions,
     ): JoinResponse = coroutineScope {
+        val startedAtMs = SystemClock.elapsedRealtime()
+        connectStartedAtMs = startedAtMs
         if (connectionState == ConnectionState.DISCONNECTED) {
             connectionState = ConnectionState.CONNECTING
         }
-        val joinResponse = client.join(url, token, options, roomOptions)
+        var effectiveOptions = options
+        if (earlyPublisher != null) {
+            closeEarlyPublisher()
+        }
+        if (effectiveOptions.singlePeerConnection) {
+            val observer = DuplexTransportObserver(this@RTCEngine, client, rtcThreadToken)
+            val publisher = pctFactory.create(
+                makeRTCConfig(null, effectiveOptions),
+                observer,
+                observer,
+                singlePeerConnection = true,
+            )
+            earlyPublisherObserver = observer
+            earlyPublisher = publisher
+            createPublisherDataChannels(publisher)
+        }
+
+        val offerValue = when (val earlyOffer = earlyPublisher?.createInitialOffer(getPublisherOfferConstraints())) {
+            is Either.Left -> earlyOffer.value.sessionDescription.toProtoSessionDescription(earlyOffer.value.offerId)
+            else -> null
+        }
+
+        val joinResponse = try {
+            client.join(url, token, options, roomOptions, offerValue)
+        } catch (e: RoomException.ConnectException) {
+            // A server that predates /rtc/v1 answers that handshake with 404.
+            if (!options.singlePeerConnection || e.statusCode != 404) {
+                onError(e)
+                throw e
+            }
+            LKLog.w { "server has no /rtc/v1 path, retrying on the legacy path with dual peer connections" }
+            effectiveOptions = options.copy(singlePeerConnection = false)
+            connectOptions = effectiveOptions
+            closeEarlyPublisher()
+            try {
+                client.join(url, token, effectiveOptions, roomOptions)
+            } catch (e: RoomException.ConnectException) {
+                onError(e)
+                throw e
+            }
+        }
         ensureActive()
 
+        if (joinResponse.hasParticipant()) {
+            localParticipantIdentity = joinResponse.participant.identity
+        }
+        // Participants first, then the original join bytes (Swift order): UniFFI discovers
+        // tracks once publishers are registered, and re-encoding would drop newer fields.
         listener?.onJoinResponse(joinResponse)
+        incomingDataTrackManager.handleSfuJoinResponse(
+            client.lastJoinEncoded
+                ?: LivekitRtc.SignalResponse.newBuilder()
+                    .setJoin(joinResponse)
+                    .build()
+                    .toByteArray(),
+        )
+        listener?.reattachRemoteDataTracks()
         isClosed = false
         listener?.onSignalConnected(false)
 
-        isSubscriberPrimary = joinResponse.subscriberPrimary
+        isSubscriberPrimary = !effectiveOptions.singlePeerConnection && joinResponse.subscriberPrimary
 
-        configure(joinResponse, options)
+        configure(joinResponse, effectiveOptions)
+        // The publisher created above needs the attempt's start time before its first offer, in
+        // case video is published before the primary transport connects.
+        transport?.publisher?.setConnectStartedAt(startedAtMs)
 
-        // create offer
-        if (!isSubscriberPrimary || joinResponse.fastPublish) {
+        // Subscriber-primary defers the publisher PC until something is published. After a full
+        // reconnect `hasPublished` is still set, so re-negotiate here — otherwise the ICE wait
+        // stalls and data-track republish never runs.
+        if (transport?.shouldNegotiatePublisherOnJoin(hasPublished) == true) {
             negotiatePublisher()
         }
+
         client.onReadyForResponses()
 
         return@coroutineScope joinResponse
@@ -292,12 +390,15 @@ internal constructor(
             configurationLock.withCheckLock(
                 {
                     ensureActive()
-                    if (publisher != null && subscriber != null) {
+                    if (transport != null) {
                         // already configured
                         return@launchBlockingOnRTCThread
                     }
                 },
             ) {
+                val publisherObserver = earlyPublisherObserver ?: PublisherTransportObserver(this@RTCEngine, client, rtcThreadToken)
+                this@RTCEngine.publisherObserver = publisherObserver
+
                 participantSid = if (joinResponse.hasParticipant()) {
                     joinResponse.participant.sid
                 } else {
@@ -307,17 +408,14 @@ internal constructor(
                 // Setup peer connections
                 val rtcConfig = makeRTCConfig(Either.Left(joinResponse), connectOptions)
 
-                publisher?.close()
-                publisher = pctFactory.create(
+                val publisher = earlyPublisher?.also {
+                    it.updateRTCConfig(rtcConfig)
+                    hasPublished = true
+                } ?: pctFactory.create(
                     rtcConfig,
                     publisherObserver,
                     publisherObserver,
-                )
-                subscriber?.close()
-                subscriber = pctFactory.create(
-                    rtcConfig,
-                    subscriberObserver,
-                    null,
+                    singlePeerConnection = connectOptions.singlePeerConnection,
                 )
 
                 val connectionStateListener: PeerConnectionStateListener = { newState ->
@@ -329,12 +427,13 @@ internal constructor(
                     }
                 }
 
-                if (joinResponse.subscriberPrimary) {
+                if (this@RTCEngine.isSubscriberPrimary) {
                     // in subscriber primary mode, server side opens sub data channels.
                     subscriberObserver.dataChannelListener = onDataChannel@{ dataChannel: DataChannel ->
                         when (dataChannel.label()) {
                             RELIABLE_DATA_CHANNEL_LABEL -> reliableDataChannelSub = dataChannel
                             LOSSY_DATA_CHANNEL_LABEL -> lossyDataChannelSub = dataChannel
+                            DATA_TRACK_DATA_CHANNEL_LABEL -> dataTrackDataChannelSub = dataChannel
                             else -> return@onDataChannel
                         }
                         dataChannel.registerObserver(DataChannelObserver(dataChannel))
@@ -351,43 +450,33 @@ internal constructor(
                     publisherObserver.connectionChangeListener = connectionStateListener
                 }
 
-                ensureActive()
-                // data channels
-                val reliableInit = DataChannel.Init()
-                reliableInit.ordered = true
-                reliableDataChannel = publisher?.withPeerConnection {
-                    createDataChannel(
-                        RELIABLE_DATA_CHANNEL_LABEL,
-                        reliableInit,
-                    ).also { dataChannel ->
+                if (connectOptions.singlePeerConnection) {
+                    transport = SinglePeerConnectionTransport(
+                        publisher,
+                        publisherObserver,
+                    )
+                } else {
+                    val subscriber = runCatching { pctFactory.create(rtcConfig, subscriberObserver, null) }
+                        .onFailure { publisher.close() }
+                        .getOrThrow()
 
-                        val dataChannelManager = DataChannelManager(dataChannel, DataChannelObserver(dataChannel), rtcThreadToken)
-                        reliableDataChannelManager = dataChannelManager
-                        dataChannel.registerObserver(dataChannelManager)
-                        reliableBufferedAmountJob?.cancel()
-                        reliableBufferedAmountJob = coroutineScope.launch {
-                            dataChannelManager::bufferedAmount.flow.collect { bufferedAmount ->
-                                synchronized(reliableStateLock) {
-                                    reliableMessageBuffer.trim(bufferedAmount)
-                                }
-                            }
-                        }
-                    }
+                    transport = DualPeerConnectionTransport(
+                        publisher,
+                        subscriber,
+                        publisherObserver,
+                        subscriberObserver,
+                        joinResponse.subscriberPrimary,
+                        joinResponse.fastPublish,
+                    )
                 }
 
                 ensureActive()
-                val lossyInit = DataChannel.Init()
-                lossyInit.ordered = false
-                lossyInit.maxRetransmits = 0
-                lossyDataChannel = publisher?.withPeerConnection {
-                    createDataChannel(
-                        LOSSY_DATA_CHANNEL_LABEL,
-                        lossyInit,
-                    ).also { dataChannel ->
-                        lossyDataChannelManager = DataChannelManager(dataChannel, DataChannelObserver(dataChannel), rtcThreadToken)
-                        dataChannel.registerObserver(lossyDataChannelManager)
-                    }
+                if (earlyPublisher == null) {
+                    createPublisherDataChannels(publisher)
                 }
+                // The transport owns the publisher from here on.
+                earlyPublisher = null
+                earlyPublisherObserver = null
             }
         }
     }
@@ -437,7 +526,7 @@ internal constructor(
         transInit: RtpTransceiverInit,
     ): SenderTransceiverHandle? {
         val sessionState = signalSessionState
-        val publisher = publisher ?: return null
+        val publisher = transport?.publisher ?: return null
         val transceiver = publisher.withPeerConnection {
             addTransceiver(rtcTrack, transInit)
         } ?: return null
@@ -461,6 +550,17 @@ internal constructor(
 
     fun close(reason: String = "Normal Closure") {
         if (isClosed) {
+            // A join that ends before its response leaves the engine closed with the early
+            // publisher still held.
+            if (earlyPublisher != null) {
+                executeBlockingOnRTCThread(rtcThreadToken) {
+                    runBlocking {
+                        configurationLock.withLock {
+                            closeEarlyPublisher()
+                        }
+                    }
+                }
+            }
             return
         }
         LKLog.v { "Close - $reason" }
@@ -474,10 +574,13 @@ internal constructor(
         connectOptions = null
         lastRoomOptions = null
         participantSid = null
+        localParticipantIdentity = null
         regionUrlProvider = null
         endSignalSession()
         abortPendingPublishTracks()
         closeResources(reason)
+        outgoingDataTrackManager.close()
+        incomingDataTrackManager.close()
         connectionState = ConnectionState.DISCONNECTED
 
         synchronized(reliableStateLock) {
@@ -491,27 +594,18 @@ internal constructor(
         executeBlockingOnRTCThread(rtcThreadToken) {
             runBlocking {
                 configurationLock.withLock {
-                    publisherObserver.connectionChangeListener = null
+                    publisherObserver?.connectionChangeListener = null
                     subscriberObserver.connectionChangeListener = null
-                    publisher?.closeBlocking()
-                    publisher = null
-                    subscriber?.closeBlocking()
-                    subscriber = null
-
-                    reliableBufferedAmountJob?.cancel()
-                    reliableBufferedAmountJob = null
-                    reliableDataChannelManager?.dispose()
-                    reliableDataChannelManager = null
-                    reliableDataChannel = null
+                    transport?.close()
+                    transport = null
+                    closeEarlyPublisher()
                     reliableDataChannelSubManager?.dispose()
                     reliableDataChannelSubManager = null
                     reliableDataChannelSub = null
-                    lossyDataChannelManager?.dispose()
-                    lossyDataChannelManager = null
-                    lossyDataChannel = null
                     lossyDataChannelSubManager?.dispose()
                     lossyDataChannelSubManager = null
                     lossyDataChannelSub = null
+                    dataTrackDataChannelSub = null
                     isSubscriberPrimary = false
                 }
             }
@@ -638,14 +732,13 @@ internal constructor(
                     }
                     connectionState = ConnectionState.RESUMING
                     LKLog.v { "Attempting soft reconnect." }
-                    subscriber?.prepareForIceRestart()
+                    transport?.prepareForIceRestart()
                     try {
                         val response = client.reconnect(url!!, token, participantSid)
                         if (response is Either.Left) {
                             val reconnectResponse = response.value
                             val rtcConfig = makeRTCConfig(Either.Right(reconnectResponse), connectOptions)
-                            subscriber?.updateRTCConfig(rtcConfig)
-                            publisher?.updateRTCConfig(rtcConfig)
+                            transport?.updateRTCConfig(rtcConfig)
                             lastMessageSeq = reconnectResponse.lastMessageSeq
                         } else {
                             LKLog.w { "Did not receive reconnect response" }
@@ -676,20 +769,7 @@ internal constructor(
 
                 withTimeoutOrNull(MAX_ICE_CONNECT_TIMEOUT_MS.toLong()) {
                     // wait until publisher ICE connected
-                    var publisherWaitJob: Job? = null
-                    if (hasPublished) {
-                        publisherWaitJob = launch {
-                            publisherObserver.waitUntilConnected()
-                        }
-                    }
-
-                    // wait until subscriber ICE connected
-                    val subscriberWaitJob = launch {
-                        subscriberObserver.waitUntilConnected()
-                    }
-
-                    listOfNotNull(publisherWaitJob, subscriberWaitJob)
-                        .joinAll()
+                    transport?.waitUntilConnected(hasPublished)
                 }
 
                 ensureActive()
@@ -698,11 +778,8 @@ internal constructor(
                     break
                 }
 
-                val subscriberConnected = subscriber?.isConnected() == true
-                val publisherConnected = !hasPublished || publisher?.isConnected() == true
-                if ((connectionState == ConnectionState.CONNECTED || connectionState == ConnectionState.RESUMING) &&
-                    subscriberConnected &&
-                    publisherConnected
+                val connected = transport?.isConnected(hasPublished) == true
+                if ((connectionState == ConnectionState.CONNECTED || connectionState == ConnectionState.RESUMING) && connected
                 ) {
                     if (connectionState == ConnectionState.RESUMING) {
                         connectionState = ConnectionState.CONNECTED
@@ -718,6 +795,10 @@ internal constructor(
                     // Is connected, notify and return.
                     regionUrlProvider?.clearAttemptedRegions()
                     client.onPCConnected()
+                    if (isFullReconnect) {
+                        outgoingDataTrackManager.republishTracks()
+                    }
+                    incomingDataTrackManager.resendSubscriptionUpdates()
                     listener?.onPostReconnect(isFullReconnect)
                     return@launch
                 }
@@ -752,7 +833,7 @@ internal constructor(
 
         coroutineScope.launch {
             negotiatePublisherMutex.withLock {
-                publisher?.negotiate?.invoke(getPublisherOfferConstraints())
+                transport?.publisher?.negotiate?.invoke(getPublisherOfferConstraints())
             }
         }
     }
@@ -891,12 +972,12 @@ internal constructor(
             return
         }
 
-        if (publisher == null) {
+        if (transport?.publisher == null) {
             throw RoomException.ConnectException("Publisher isn't setup yet! Is the room connected?")
         }
 
-        if (publisher?.isConnected() != true &&
-            publisher?.iceConnectionState() != PeerConnection.IceConnectionState.CHECKING
+        if (transport?.publisher?.isConnected() != true &&
+            transport?.publisher?.iceConnectionState() != PeerConnection.IceConnectionState.CHECKING
         ) {
             // start negotiation
             this.negotiatePublisher()
@@ -914,7 +995,7 @@ internal constructor(
         // wait until publisher ICE connected
         val endTime = SystemClock.elapsedRealtime() + MAX_ICE_CONNECT_TIMEOUT_MS
         while (SystemClock.elapsedRealtime() < endTime) {
-            if (publisher?.isConnected() == true &&
+            if (transport?.publisher?.isConnected() == true &&
                 channelManager.state == DataChannel.State.OPEN
             ) {
                 return
@@ -923,8 +1004,125 @@ internal constructor(
         }
 
         throw RoomException.ConnectException(
-            "could not establish publisher connection: publisher state: ${publisherObserver.connectionState}, channel state: ${channelManager.state}",
+            "could not establish publisher connection: publisher state: ${publisherObserver?.connectionState}, channel state: ${channelManager.state}",
         )
+    }
+
+    /**
+     * Negotiates the publisher if needed and waits until the `_data_track` channel is open.
+     *
+     * Data-track publish must not proceed until then: [sendDataTrackPackets] queues at most one
+     * frame while the channel is not [DataChannel.State.OPEN].
+     *
+     * [DataTrackPublisherChannel] re-reads its manager each pass rather than capturing it, so a
+     * publish in flight when a full reconnect swaps the transport waits for the replacement
+     * channel instead of failing against a disposed one. A real [close] fails it as a disconnect.
+     */
+    @Throws(exceptionClasses = [DataTrackPublishException::class])
+    internal suspend fun ensureDataTrackPublisherConnected() {
+        // Always mark publish intent so a full reconnect's joinImpl renegotiates even if this
+        // wait started against a torn-down publisher transport.
+        if (isSubscriberPrimary) {
+            val publisherTransport = transport?.publisher
+            val iceChecking = publisherTransport?.iceConnectionState() ==
+                PeerConnection.IceConnectionState.CHECKING
+            if (publisherTransport?.isConnected() != true && !iceChecking) {
+                negotiatePublisher()
+            }
+        }
+
+        val opened = dataTrackPublisherChannel.awaitOpen(MAX_ICE_CONNECT_TIMEOUT_MS.toLong()) { isClosed }
+        when (opened) {
+            true -> return
+            false -> throw DataTrackPublishException.Disconnected(
+                "Lost the connection while establishing the publisher data track channel",
+            )
+            null -> throw DataTrackPublishException.Timeout(
+                "Timed out establishing the publisher data track channel",
+            )
+        }
+    }
+
+    /**
+     * Closes the early publisher when one is still unadopted, and the publisher's data channels
+     * with it. The 404 fallback calls this so the legacy join starts from nothing, a join calls
+     * it for the publisher of an earlier join that ended before its response, and close and
+     * closeResources call it when tearing the connection down.
+     */
+    private suspend fun closeEarlyPublisher() {
+        earlyPublisher?.close()
+        earlyPublisher = null
+        earlyPublisherObserver = null
+        reliableBufferedAmountJob?.cancel()
+        reliableBufferedAmountJob = null
+        reliableDataChannelManager?.dispose()
+        reliableDataChannelManager = null
+        reliableDataChannel = null
+        lossyDataChannelManager?.dispose()
+        lossyDataChannelManager = null
+        lossyDataChannel = null
+        dataTrackPublisherChannel.detach()
+    }
+
+    /**
+     * Creates the publisher's three data channels on [publisher]: reliable, lossy, and the
+     * `_data_track` channel handed to [dataTrackPublisherChannel]. They are created before the
+     * publisher's first offer, so that offer carries their `m=application` section.
+     */
+    private suspend fun createPublisherDataChannels(publisher: PeerConnectionTransport) {
+        val reliableInit = DataChannel.Init()
+        reliableInit.ordered = true
+        reliableDataChannel = publisher.withPeerConnection {
+            createDataChannel(
+                RELIABLE_DATA_CHANNEL_LABEL,
+                reliableInit,
+            ).also { dataChannel ->
+                val dataChannelManager = DataChannelManager(dataChannel, DataChannelObserver(dataChannel), rtcThreadToken)
+                reliableDataChannelManager = dataChannelManager
+                dataChannel.registerObserver(dataChannelManager)
+                reliableBufferedAmountJob?.cancel()
+                reliableBufferedAmountJob = coroutineScope.launch {
+                    dataChannelManager::bufferedAmount.flow.collect { bufferedAmount ->
+                        synchronized(reliableStateLock) {
+                            reliableMessageBuffer.trim(bufferedAmount)
+                        }
+                    }
+                }
+            }
+        }
+
+        coroutineContext.ensureActive()
+        val lossyInit = DataChannel.Init()
+        lossyInit.ordered = false
+        lossyInit.maxRetransmits = 0
+        lossyDataChannel = publisher.withPeerConnection {
+            createDataChannel(
+                LOSSY_DATA_CHANNEL_LABEL,
+                lossyInit,
+            ).also { dataChannel ->
+                lossyDataChannelManager = DataChannelManager(dataChannel, DataChannelObserver(dataChannel), rtcThreadToken)
+                dataChannel.registerObserver(lossyDataChannelManager)
+            }
+        }
+
+        coroutineContext.ensureActive()
+        val dataTrackInit = DataChannel.Init()
+        dataTrackInit.ordered = false
+        dataTrackInit.maxRetransmits = 0
+        publisher.withPeerConnection {
+            createDataChannel(
+                DATA_TRACK_DATA_CHANNEL_LABEL,
+                dataTrackInit,
+            ).also { dataChannel ->
+                val dataChannelManager = DataChannelManager(
+                    dataChannel,
+                    DataChannelObserver(dataChannel),
+                    rtcThreadToken,
+                )
+                dataChannel.registerObserver(dataChannelManager)
+                dataTrackPublisherChannel.attach(dataChannelManager, coroutineScope)
+            }
+        }
     }
 
     private fun dataChannelManagerForKind(kind: LivekitModels.DataPacket.Kind): DataChannelManager? =
@@ -944,18 +1142,7 @@ internal constructor(
     private fun getPublisherOfferConstraints(): MediaConstraints {
         return MediaConstraints().apply {
             with(mandatory) {
-                add(
-                    MediaConstraints.KeyValuePair(
-                        MediaConstraintKeys.OFFER_TO_RECV_AUDIO,
-                        MediaConstraintKeys.FALSE,
-                    ),
-                )
-                add(
-                    MediaConstraints.KeyValuePair(
-                        MediaConstraintKeys.OFFER_TO_RECV_VIDEO,
-                        MediaConstraintKeys.FALSE,
-                    ),
-                )
+                transport?.publisherOfferConstraints?.let { addAll(it) }
                 if (connectionState == ConnectionState.RECONNECTING || connectionState == ConnectionState.RESUMING) {
                     add(
                         MediaConstraints.KeyValuePair(
@@ -969,7 +1156,7 @@ internal constructor(
     }
 
     private fun makeRTCConfig(
-        serverResponse: Either<JoinResponse, ReconnectResponse>,
+        serverResponse: Either<JoinResponse, ReconnectResponse>?,
         connectOptions: ConnectOptions,
     ): RTCConfiguration {
         // Convert protobuf ice servers
@@ -978,12 +1165,13 @@ internal constructor(
             val responseServers = when (serverResponse) {
                 is Either.Left -> serverResponse.value.iceServersList
                 is Either.Right -> serverResponse.value.iceServersList
+                null -> emptyList()
             }
             for (serverInfo in responseServers) {
                 servers.add(serverInfo.toWebrtc())
             }
 
-            if (servers.isEmpty()) {
+            if (servers.isEmpty() && serverResponse != null) {
                 servers.addAll(SignalClient.DEFAULT_ICE_SERVERS)
             }
             servers
@@ -1013,6 +1201,12 @@ internal constructor(
                     PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
             }
 
+        // WARP: SNAP (SCTP Negotiation Acceleration Protocol) puts this side's SCTP INIT parameters
+        // into the SDP data m-section, letting a data channel skip SCTP's cookie exchange and saving
+        // up to two round trips on setup. It's negotiated with the server and falls back to plain
+        // SCTP when unsupported, so it's enabled unconditionally, even over a user-provided config.
+        rtcConfig.enableSctpSnap = true
+
         val clientConfig = when (serverResponse) {
             is Either.Left -> {
                 if (serverResponse.value.hasClientConfiguration()) {
@@ -1029,6 +1223,8 @@ internal constructor(
                     null
                 }
             }
+
+            null -> null
         }
         if (clientConfig != null) {
             if (clientConfig.forceRelay == LivekitModels.ClientConfigSetting.ENABLED) {
@@ -1048,6 +1244,7 @@ internal constructor(
         fun onEngineDisconnected(reason: DisconnectReason)
         fun onFailToConnect(error: Throwable)
         fun onJoinResponse(response: JoinResponse)
+        fun reattachRemoteDataTracks() {}
         fun onAddTrack(receiver: RtpReceiver, track: MediaStreamTrack, streams: Array<out MediaStream>)
         fun onUpdateParticipants(updates: List<LivekitModels.ParticipantInfo>)
         fun onActiveSpeakersUpdate(speakers: List<LivekitModels.SpeakerInfo>)
@@ -1055,12 +1252,13 @@ internal constructor(
         fun onRoomUpdate(update: LivekitModels.Room)
         fun onConnectionQuality(updates: List<LivekitRtc.ConnectionQualityInfo>)
         fun onSpeakersChanged(speakers: List<LivekitModels.SpeakerInfo>)
-        fun onUserPacket(packet: LivekitModels.UserPacket, kind: LivekitModels.DataPacket.Kind, encryptionType: LivekitModels.Encryption.Type)
+        fun onUserPacket(packet: LivekitModels.UserPacket, kind: LivekitModels.DataPacket.Kind, encryptionType: LivekitModels.Encryption.Type, participantIdentity: String)
         fun onStreamStateUpdate(streamStates: List<LivekitRtc.StreamStateInfo>)
         fun onSubscribedQualityUpdate(subscribedQualityUpdate: LivekitRtc.SubscribedQualityUpdate)
+        fun onRequestSubscribedCodecRefresh() {}
         fun onSubscriptionPermissionUpdate(subscriptionPermissionUpdate: LivekitRtc.SubscriptionPermissionUpdate)
         fun onSubscriptionError(subscriptionResponse: LivekitRtc.SubscriptionResponse)
-        fun onSignalConnected(isResume: Boolean)
+        suspend fun onSignalConnected(isResume: Boolean)
         fun onFullReconnecting()
         suspend fun onPostReconnect(isFullReconnect: Boolean)
         fun onLocalTrackUnpublished(trackUnpublished: LivekitRtc.TrackUnpublishedResponse)
@@ -1083,6 +1281,15 @@ internal constructor(
          */
         @VisibleForTesting
         const val LOSSY_DATA_CHANNEL_LABEL = "_lossy"
+
+        /**
+         * Dedicated data channel for LiveKit data-track packets.
+         *
+         * @suppress
+         */
+        @VisibleForTesting
+        const val DATA_TRACK_DATA_CHANNEL_LABEL = "_data_track"
+
         internal const val TARGET_DATA_PACKET_SIZE = 15 * 1024 // 15 KB
 
         /**
@@ -1112,101 +1319,46 @@ internal constructor(
 
     // ---------------------------------- SignalClient.Listener --------------------------------------//
 
-    override fun onServerAnswer(sessionDescription: SessionDescription, offerId: Int) {
-        LKLog.v { "received server answer: ${sessionDescription.type}, ${runBlocking { publisher?.signalingState() }}" }
+    override fun onServerAnswer(sessionDescription: SessionDescription, offerId: Int, midToTrackId: Map<String, String>) {
+        LKLog.v { "received server answer: ${sessionDescription.type}, ${runBlocking { transport?.publisher?.signalingState() }}" }
         coroutineScope.launch {
-            when (val outcome = publisher?.setRemoteDescription(sessionDescription, offerId).nullSafe()) {
+            when (val outcome = transport?.applyServerAnswer(sessionDescription, offerId, midToTrackId).nullSafe()) {
                 is Either.Left -> {
-                    // do nothing.
+                    listener?.onRequestSubscribedCodecRefresh()
                 }
 
                 is Either.Right -> {
                     LKLog.e { "error setting remote description for answer: ${outcome.value} " }
+                    if (transport?.publisher?.hasPendingInitialOffer() == true) {
+                        // The offer sent with the join request could not be applied, so this
+                        // peer connection cannot be negotiated. Rejoin with a new one.
+                        fullReconnectOnNext = true
+                        reconnect()
+                    }
                 }
             }
         }
     }
 
     override fun onServerOffer(sessionDescription: SessionDescription, offerId: Int) {
-        LKLog.v { "received server offer: ${sessionDescription.type}, ${runBlocking { publisher?.signalingState() }}" }
+        LKLog.v { "received server offer: ${sessionDescription.type}, ${runBlocking { transport?.publisher?.signalingState() }}" }
         coroutineScope.launch {
-            run {
-                when (val outcome = subscriber?.setRemoteDescription(sessionDescription, offerId).nullSafe()) {
-                    is Either.Right -> {
-                        LKLog.e { "error setting remote description for offer: ${outcome.value} " }
-                        return@launch
-                    }
-
-                    else -> {}
-                }
+            val answer = transport?.answerServerOffer(sessionDescription, offerId).nullSafe()
+            if (answer.isRight()) {
+                LKLog.e { "Failed to process server offer, ${answer.value}" }
+                return@launch
             }
-
             if (isClosed) {
                 return@launch
             }
-
-            val answer = run {
-                when (val outcome = subscriber?.withPeerConnection { createAnswer(MediaConstraints()) }.nullSafe()) {
-                    is Either.Left -> outcome.value
-                    is Either.Right -> {
-                        LKLog.e { "error creating answer: ${outcome.value}" }
-                        return@launch
-                    }
-                }
-            }
-
-            if (isClosed) {
-                return@launch
-            }
-
-            val stereoAnswer = answer.ensureStereoOpus(sessionDescription)
-
-            val answerToSend = setLocalDescriptionWithStereoFallback(
-                stereoAnswer = stereoAnswer,
-                fallbackAnswer = answer,
-            ) ?: return@launch
-
-            if (isClosed) {
-                return@launch
-            }
-            client.sendAnswer(answerToSend, offerId)
-        }
-    }
-
-    private suspend fun setLocalDescriptionWithStereoFallback(
-        stereoAnswer: SessionDescription,
-        fallbackAnswer: SessionDescription,
-    ): SessionDescription? {
-        when (val outcome = subscriber?.withPeerConnection { setLocalDescription(stereoAnswer) }.nullSafe()) {
-            is Either.Left -> return stereoAnswer
-            is Either.Right -> LKLog.e { "error setting local description for munged answer: ${outcome.value}" }
-        }
-        // Fall back to the un-munged answer rather than leaving the
-        // subscriber without a local description (mirrors
-        // PeerConnectionTransport.setMungedSdp).
-        when (val fallback = subscriber?.withPeerConnection { setLocalDescription(fallbackAnswer) }.nullSafe()) {
-            is Either.Left -> return fallbackAnswer
-            is Either.Right -> {
-                LKLog.e { "error setting local description for answer: ${fallback.value}" }
-                return null
-            }
+            client.sendAnswer(answer.value, offerId)
         }
     }
 
     override fun onTrickle(candidate: IceCandidate, target: LivekitRtc.SignalTarget) {
         LKLog.v { "received ice candidate from peer: $candidate, $target" }
-        when (target) {
-            LivekitRtc.SignalTarget.PUBLISHER -> {
-                publisher?.addIceCandidate(candidate)
-                    ?: LKLog.w { "received candidate for publisher when we don't have one. ignoring." }
-            }
-
-            LivekitRtc.SignalTarget.SUBSCRIBER -> {
-                subscriber?.addIceCandidate(candidate)
-                    ?: LKLog.w { "received candidate for subscriber when we don't have one. ignoring." }
-            }
-
-            else -> LKLog.i { "unknown ice candidate target?" }
+        if (transport?.addIceCandidate(candidate, target) != true) {
+            LKLog.w { "received candidate for $target when we don't have one. ignoring." }
         }
     }
 
@@ -1236,8 +1388,13 @@ internal constructor(
         listener?.onLocalTrackSubscribed(trackSubscribed)
     }
 
-    override fun onParticipantUpdate(updates: List<LivekitModels.ParticipantInfo>) {
+    override fun onParticipantUpdate(updates: List<LivekitModels.ParticipantInfo>, encoded: ByteArray) {
         listener?.onUpdateParticipants(updates)
+        val identity = localParticipantIdentity
+        if (identity != null) {
+            incomingDataTrackManager.handleSfuParticipantUpdate(encoded, identity)
+        }
+        listener?.reattachRemoteDataTracks()
     }
 
     override fun onSpeakersChanged(speakers: List<LivekitModels.SpeakerInfo>) {
@@ -1328,6 +1485,48 @@ internal constructor(
         listener?.onLocalTrackUnpublished(trackUnpublished)
     }
 
+    override fun onPublishDataTrackResponse(encoded: ByteArray) {
+        outgoingDataTrackManager.handleSfuPublishResponse(encoded)
+    }
+
+    override fun onUnpublishDataTrackResponse(encoded: ByteArray) {
+        outgoingDataTrackManager.handleSfuUnpublishResponse(encoded)
+    }
+
+    override fun onRequestResponse(encoded: ByteArray) {
+        outgoingDataTrackManager.handleSfuRequestResponse(encoded)
+    }
+
+    override fun onDataTrackSubscriberHandles(encoded: ByteArray) {
+        incomingDataTrackManager.handleSubscriberHandles(encoded)
+    }
+
+    override fun onMediaSectionsRequirement(requirement: LivekitRtc.MediaSectionsRequirement) {
+        coroutineScope.launch {
+            transport?.handleMediaSectionsRequirement(requirement)
+            // The server asks for an offer this way, including when it needs no new section.
+            negotiatePublisher()
+        }
+    }
+
+    /**
+     * Forwards an encoded [LivekitRtc.SignalRequest] produced by a UniFFI data track manager.
+     */
+    internal fun sendDataTrackSignalRequest(requestBytes: ByteArray) {
+        // Data-track publish / subscribe signaling requires the publisher PC / `_data_track` DC.
+        if (!hasPublished) {
+            negotiatePublisher()
+        }
+        client.sendEncodedRequest(requestBytes)
+    }
+
+    /**
+     * Queues serialized data-track packets on the dedicated `_data_track` data channel.
+     */
+    internal fun sendDataTrackPackets(packets: List<ByteArray>) {
+        dataTrackPublisherChannel.sendPackets(packets)
+    }
+
     // --------------------------------- DataChannel.Observer ------------------------------------//
 
     fun onBufferedAmountChange(dataChannel: DataChannel, previousAmount: Long) {
@@ -1340,7 +1539,16 @@ internal constructor(
         if (buffer == null) {
             return
         }
-        var dp = LivekitModels.DataPacket.parseFrom(ByteString.copyFrom(buffer.data))
+        if (dataChannel.label() == DATA_TRACK_DATA_CHANNEL_LABEL) {
+            incomingDataTrackManager.handlePacketReceived(ByteString.copyFrom(buffer.data).toByteArray())
+            return
+        }
+        var dp = try {
+            LivekitModels.DataPacket.parseFrom(ByteString.copyFrom(buffer.data))
+        } catch (e: InvalidProtocolBufferException) {
+            LKLog.w(e) { "Failed to parse data packet, dropping." }
+            return
+        }
 
         if (dp.sequence > 0 && dp.participantSid.isNotEmpty()) {
             synchronized(reliableStateLock) {
@@ -1369,7 +1577,12 @@ internal constructor(
                 LKLog.i { "Failed to decrypt data packet." }
                 return
             }
-            val payload = LivekitModels.EncryptedPacketPayload.parseFrom(decryptedData)
+            val payload = try {
+                LivekitModels.EncryptedPacketPayload.parseFrom(decryptedData)
+            } catch (e: InvalidProtocolBufferException) {
+                LKLog.w(e) { "Failed to parse decrypted data packet, dropping." }
+                return
+            }
 
             dp = with(dp.toBuilder()) {
                 setFromEncryptedPayload(payload)
@@ -1383,7 +1596,7 @@ internal constructor(
             }
 
             LivekitModels.DataPacket.ValueCase.USER -> {
-                listener?.onUserPacket(dp.user, dp.kind, encryptionType)
+                listener?.onUserPacket(dp.user, dp.kind, encryptionType, dp.participantIdentity)
             }
 
             LivekitModels.DataPacket.ValueCase.SIP_DTMF -> {
@@ -1442,19 +1655,10 @@ internal constructor(
         }
     }
 
-    fun sendSyncState(
+    suspend fun sendSyncState(
         subscription: LivekitRtc.UpdateSubscription,
         publishedTracks: List<LivekitRtc.TrackPublishedResponse>,
     ) {
-        var answer: LivekitRtc.SessionDescription? = null
-        var offer: LivekitRtc.SessionDescription? = null
-        runBlocking {
-            subscriber?.withPeerConnection {
-                answer = localDescription?.toProtoSessionDescription()
-                offer = remoteDescription?.toProtoSessionDescription()
-            }
-        }
-
         val dataChannelInfos = LivekitModels.DataPacket.Kind.entries
             .filterNot { it == LivekitModels.DataPacket.Kind.UNRECOGNIZED }
             .mapNotNull { kind -> dataChannelForKind(kind) }
@@ -1475,15 +1679,28 @@ internal constructor(
             }
         }
 
-        val syncState = with(LivekitRtc.SyncState.newBuilder()) {
-            if (answer != null) {
-                setAnswer(answer)
+        val publishDataTracks = outgoingDataTrackManager.publishResponsesForSyncState().mapNotNull { bytes ->
+            try {
+                LivekitRtc.PublishDataTrackResponse.parseFrom(bytes)
+            } catch (e: Exception) {
+                e.rethrowIfCancellationSignal()
+                LKLog.w(e) { "Failed to parse PublishDataTrackResponse for sync state" }
+                null
             }
-            if (offer != null) {
-                setOffer(offer)
+        }
+
+        val syncStateDescription = transport?.syncStateDescriptions()
+
+        val syncState = with(LivekitRtc.SyncState.newBuilder()) {
+            if (syncStateDescription?.answer != null) {
+                setAnswer(syncStateDescription.answer)
+            }
+            if (syncStateDescription?.offer != null) {
+                setOffer(syncStateDescription.offer)
             }
             setSubscription(subscription)
             addAllPublishTracks(publishedTracks)
+            addAllPublishDataTracks(publishDataTracks)
             addAllDataChannels(dataChannelInfos)
             addAllDatachannelReceiveStates(dataChannelReceiveStates)
             build()
@@ -1494,20 +1711,20 @@ internal constructor(
 
     fun getPublisherRTCStats(callback: RTCStatsCollectorCallback) {
         runBlocking {
-            publisher?.withPeerConnection { getStats(callback) }
+            transport?.publisher?.withPeerConnection { getStats(callback) }
                 ?: callback.onStatsDelivered(RTCStatsReport(0, emptyMap()))
         }
     }
 
     fun getSubscriberRTCStats(callback: RTCStatsCollectorCallback) {
         runBlocking {
-            subscriber?.withPeerConnection { getStats(callback) }
+            transport?.subscriber?.withPeerConnection { getStats(callback) }
                 ?: callback.onStatsDelivered(RTCStatsReport(0, emptyMap()))
         }
     }
 
     fun createStatsGetter(sender: RtpSender): RTCStatsGetter {
-        val p = publisher
+        val p = transport?.publisher
         return { statsCallback: RTCStatsCollectorCallback ->
             runBlocking {
                 p?.withPeerConnection {
@@ -1517,8 +1734,16 @@ internal constructor(
         }
     }
 
+    /**
+     * @return the track SID the server mapped to the media section that [receiver] receives on,
+     * or null if the media section has no mapping.
+     */
+    internal fun getTrackSidForReceiver(receiver: RtpReceiver): String? {
+        return transport?.trackIdForReceiver(receiver)
+    }
+
     fun createStatsGetter(receiver: RtpReceiver): RTCStatsGetter {
-        val p = subscriber
+        val p = transport?.subscriber
         return { statsCallback: RTCStatsCollectorCallback ->
             runBlocking {
                 p?.withPeerConnection {
@@ -1529,12 +1754,12 @@ internal constructor(
     }
 
     internal fun registerTrackBitrateInfo(cid: String, trackBitrateInfo: TrackBitrateInfo) {
-        publisher?.registerTrackBitrateInfo(cid, trackBitrateInfo)
+        transport?.publisher?.registerTrackBitrateInfo(cid, trackBitrateInfo)
     }
 
     internal fun removeTrack(rtcTrack: MediaStreamTrack) {
         runBlocking {
-            publisher?.withPeerConnection {
+            transport?.publisher?.withPeerConnection {
                 val senders = this.senders
                 for (sender in senders) {
                     val t = sender.track() ?: continue
@@ -1551,7 +1776,7 @@ internal constructor(
             return
         }
         runBlocking {
-            publisher?.withPeerConnection {
+            transport?.publisher?.withPeerConnection {
                 for (transceiver in transceivers) {
                     if (!transceiver.isStopped) {
                         transceiver.stopInternal()
@@ -1582,7 +1807,7 @@ internal constructor(
         return runBlocking {
             publisher.withPeerConnection {
                 val sessionState = signalSessionState
-                val publisherIsIdle = this@RTCEngine.publisher === publisher &&
+                val publisherIsIdle = this@RTCEngine.transport?.publisher === publisher &&
                     connectionState == ConnectionState.CONNECTED &&
                     reconnectingJob?.isActive != true &&
                     senderTransceiver.signalSessionState === sessionState &&
@@ -1602,11 +1827,11 @@ internal constructor(
 
     @VisibleForTesting
     fun getPublisherPeerConnection() =
-        publisher!!.peerConnection
+        transport!!.publisher.peerConnection
 
     @VisibleForTesting
     fun getSubscriberPeerConnection() =
-        subscriber!!.peerConnection
+        transport!!.subscriber.peerConnection
 }
 
 /**
