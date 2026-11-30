@@ -88,7 +88,10 @@ class ConnectionParamsTest : MockE2ETest() {
             room.connect(
                 url = TestData.EXAMPLE_URL,
                 token = "token",
-                options = ConnectOptions(clientProtocol = ClientProtocolVersion.DATA_STREAM_RPC),
+                options = ConnectOptions(
+                    singlePeerConnection = false,
+                    clientProtocol = ClientProtocolVersion.DATA_STREAM_RPC,
+                ),
             )
         }
         prepareSignal()

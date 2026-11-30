@@ -19,6 +19,7 @@ package io.livekit.android.test
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.google.protobuf.MessageLite
+import io.livekit.android.ConnectOptions
 import io.livekit.android.room.Room
 import io.livekit.android.test.mock.MockPeerConnection
 import io.livekit.android.test.mock.MockWebSocketFactory
@@ -88,6 +89,7 @@ abstract class MockE2ETest : BaseTest() {
             room.connect(
                 url = TestData.EXAMPLE_URL,
                 token = "token",
+                options = ConnectOptions(singlePeerConnection = false),
             )
         }
         prepareSignal(joinResponse)

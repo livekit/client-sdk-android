@@ -228,7 +228,7 @@ class LocalParticipantMockE2ETest : MockE2ETest() {
             room.connect(
                 url = TestData.EXAMPLE_URL,
                 token = "",
-                options = ConnectOptions(audio = true),
+                options = ConnectOptions(singlePeerConnection = false, audio = true),
             )
         }
         prepareSignal(TestData.JOIN)

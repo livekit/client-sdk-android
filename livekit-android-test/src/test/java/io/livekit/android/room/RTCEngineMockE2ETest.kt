@@ -116,6 +116,7 @@ class RTCEngineMockE2ETest : MockE2ETest() {
                 url = TestData.EXAMPLE_URL,
                 token = "token",
                 options = ConnectOptions(
+                    singlePeerConnection = false,
                     rtcConfig = PeerConnection.RTCConfiguration(emptyList()).apply {
                         iceTransportsType = PeerConnection.IceTransportsType.RELAY
                     },
