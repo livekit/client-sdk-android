@@ -29,17 +29,20 @@ internal class DuplexTransportObserver(engine: RTCEngine, client: SignalClient, 
 
     override fun onTrack(transceiver: RtpTransceiver?) {
         // libwebrtc reports a transceiver here before it reports the same receiver through
-        // onAddTrack, so the media section is recorded before this callback returns.
-        val mid = transceiver?.mid
-        val receiverId = transceiver?.receiver?.id()
-        if (mid != null && receiverId != null) {
-            engine.setReceiverMid(receiverId, mid)
-        }
+        // onAddTrack, and the RTC thread runs the two in that order, so the media section is
+        // recorded before the track is resolved.
+        executeOnRTCThread(rtcThreadToken) {
+            val mid = transceiver?.mid
+            val receiverId = transceiver?.receiver?.id()
+            if (mid != null && receiverId != null) {
+                engine.setReceiverMid(receiverId, mid)
+            }
 
-        when (transceiver?.mediaType) {
-            MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO -> LKLog.v { "peerconn started receiving audio" }
-            MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO -> LKLog.v { "peerconn started receiving video" }
-            else -> LKLog.d { "peerconn started receiving unknown media type: ${transceiver?.mediaType}" }
+            when (transceiver?.mediaType) {
+                MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO -> LKLog.v { "peerconn started receiving audio" }
+                MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO -> LKLog.v { "peerconn started receiving video" }
+                else -> LKLog.d { "peerconn started receiving unknown media type: ${transceiver?.mediaType}" }
+            }
         }
     }
 

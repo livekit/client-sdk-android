@@ -33,6 +33,7 @@ import org.junit.Before
 import org.junit.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.doReturn
+import org.mockito.kotlin.inOrder
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
 import org.mockito.kotlin.verify
@@ -136,6 +137,56 @@ class DuplexTransportObserverTest {
         observer.onTrack(audio)
         observer.onTrack(video)
         observer.onTrack(null)
+        flushRTCThread()
+    }
+
+    private fun receivingTransceiver(receiver: RtpReceiver, mid: String?) = mock<RtpTransceiver> {
+        on { this.mid } doReturn mid
+        on { this.receiver } doReturn receiver
+    }
+
+    @Test
+    fun receivingTransceiverRecordsItsMid() {
+        whenever(receiver.id()).thenReturn("receiver")
+
+        observer.onTrack(receivingTransceiver(receiver, mid = "1"))
+        flushRTCThread()
+
+        verify(engine).setReceiverMid("receiver", "1")
+    }
+
+    @Test
+    fun receivingTransceiverWithoutMidIsNotRecorded() {
+        whenever(receiver.id()).thenReturn("receiver")
+
+        observer.onTrack(receivingTransceiver(receiver, mid = null))
+        flushRTCThread()
+
+        verify(engine, never()).setReceiverMid(any(), any())
+    }
+
+    @Test
+    fun midIsRecordedBeforeTheTrackIsForwarded() {
+        whenever(receiver.id()).thenReturn("receiver")
+
+        observer.onTrack(receivingTransceiver(receiver, mid = "1"))
+        observer.onAddTrack(receiver, streams)
+        flushRTCThread()
+
+        val order = inOrder(engine, engineListener)
+        order.verify(engine).setReceiverMid("receiver", "1")
+        order.verify(engineListener).onAddTrack(receiver, track, streams)
+    }
+
+    @Test
+    fun receivingTransceiverAfterDisposeIsDropped() {
+        whenever(receiver.id()).thenReturn("receiver")
+        val disposedObserver = DuplexTransportObserver(engine, client, disposedToken)
+
+        disposedObserver.onTrack(receivingTransceiver(receiver, mid = "1"))
+        flushRTCThread()
+
+        verify(engine, never()).setReceiverMid(any(), any())
     }
 
     // endregion
