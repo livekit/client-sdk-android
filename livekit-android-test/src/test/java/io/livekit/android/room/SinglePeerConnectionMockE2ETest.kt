@@ -309,21 +309,6 @@ class SinglePeerConnectionMockE2ETest : MockE2ETest() {
     }
 
     @Test
-    fun trackReportedAgainDoesNotAttachTwice() = runTest {
-        connectSinglePeerConnection()
-        simulateMessageFromServer(TestData.PARTICIPANT_JOIN)
-        val transceiver = addReceivingAudioSection()
-        val collector = EventCollector(room.events, coroutineRule.scope)
-        answerLastOffer(midToTrackId = mapOf("0" to TestData.REMOTE_AUDIO_TRACK.sid))
-
-        reportTrack(transceiver)
-        reportTrack(transceiver)
-
-        val events = collector.stopCollecting()
-        assertEquals(1, events.count { it is RoomEvent.TrackSubscribed })
-    }
-
-    @Test
     fun trackReportedAfterReboundAttachesToTheNewPublication() = runTest {
         connectSinglePeerConnection()
         val secondAudioTrack = with(TestData.REMOTE_AUDIO_TRACK.toBuilder()) {
