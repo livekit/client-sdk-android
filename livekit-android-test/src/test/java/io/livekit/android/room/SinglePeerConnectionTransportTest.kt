@@ -46,6 +46,7 @@ import livekit.org.webrtc.SessionDescription
 import livekit.org.webrtc.WebRTCInitializer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -223,31 +224,37 @@ class SinglePeerConnectionTransportTest {
     // region trackIdForReceiver
 
     /**
-     * Adds a receiving media section with [mid] to the publisher.
+     * Adds a receiving media section with [mid] to the publisher and reports it to this
+     * transport, as the peer connection does when the section starts receiving.
      *
      * @return the receiver of the media section.
      */
-    private fun receiverForMid(mid: String?, mediaType: MediaType = MediaType.MEDIA_TYPE_AUDIO): RtpReceiver {
+    private fun SinglePeerConnectionTransport.receiverForMid(
+        mid: String,
+        mediaType: MediaType = MediaType.MEDIA_TYPE_AUDIO,
+    ): RtpReceiver {
         val transceiver = publisherPc.addTransceiver(
             mediaType,
             RtpTransceiverInit(RtpTransceiverDirection.RECV_ONLY),
         )
         whenever(transceiver.mid).thenReturn(mid)
+        setReceiverMid(transceiver.receiver.id(), mid)
         return transceiver.receiver
     }
 
     @Test
     fun trackIdForReceiverIsNullBeforeAnswer() {
-        val receiver = receiverForMid("0")
+        val transport = transport()
+        val receiver = transport.receiverForMid("0")
 
-        assertNull(transport().trackIdForReceiver(receiver))
+        assertNull(transport.trackIdForReceiver(receiver))
     }
 
     @Test
     fun trackIdForReceiverComesFromAnswer() = runTest {
         val transport = transport()
-        val audioReceiver = receiverForMid("0")
-        val videoReceiver = receiverForMid("1", MediaType.MEDIA_TYPE_VIDEO)
+        val audioReceiver = transport.receiverForMid("0")
+        val videoReceiver = transport.receiverForMid("1", MediaType.MEDIA_TYPE_VIDEO)
 
         transport.applyServerAnswer(answer(), offerId = 7, midToTrackId = mapOf("0" to "TR_a", "1" to "TR_b"))
 
@@ -258,17 +265,7 @@ class SinglePeerConnectionTransportTest {
     @Test
     fun trackIdForReceiverIsNullForUnmappedMid() = runTest {
         val transport = transport()
-        val receiver = receiverForMid("2")
-
-        transport.applyServerAnswer(answer(), offerId = 7, midToTrackId = mapOf("0" to "TR_a"))
-
-        assertNull(transport.trackIdForReceiver(receiver))
-    }
-
-    @Test
-    fun trackIdForReceiverIsNullWithoutMid() = runTest {
-        val transport = transport()
-        val receiver = receiverForMid(null)
+        val receiver = transport.receiverForMid("2")
 
         transport.applyServerAnswer(answer(), offerId = 7, midToTrackId = mapOf("0" to "TR_a"))
 
@@ -278,7 +275,7 @@ class SinglePeerConnectionTransportTest {
     @Test
     fun trackIdForReceiverIsNullForUnknownReceiver() = runTest {
         val transport = transport()
-        receiverForMid("0")
+        transport.receiverForMid("0")
 
         transport.applyServerAnswer(answer(), offerId = 7, midToTrackId = mapOf("0" to "TR_a"))
 
@@ -286,20 +283,26 @@ class SinglePeerConnectionTransportTest {
     }
 
     @Test
-    fun trackIdForReceiverIsNullWhenClosed() = runTest {
+    fun trackIdForReceiverLeavesHeldTransceiversUsable() = runTest {
+        publisherPc.disposesTransceiversOnGet = true
         val transport = transport()
-        val receiver = receiverForMid("0")
+        val sending = publisherPc.addTransceiver(
+            MediaType.MEDIA_TYPE_VIDEO,
+            RtpTransceiverInit(RtpTransceiverDirection.SEND_ONLY),
+        )
+        val receiver = transport.receiverForMid("0")
         transport.applyServerAnswer(answer(), offerId = 7, midToTrackId = mapOf("0" to "TR_a"))
 
-        publisher.close()
+        assertEquals("TR_a", transport.trackIdForReceiver(receiver))
 
-        assertNull(transport.trackIdForReceiver(receiver))
+        assertFalse(sending.isStopped)
+        assertNotNull(sending.sender.parameters)
     }
 
     @Test
     fun trackIdForReceiverKeepsMappingAcrossAnswerWithoutOne() = runTest {
         val transport = transport()
-        val receiver = receiverForMid("0")
+        val receiver = transport.receiverForMid("0")
 
         transport.applyServerAnswer(answer("first"), offerId = 7, midToTrackId = mapOf("0" to "TR_a"))
         transport.applyServerAnswer(answer("second"), offerId = 8, midToTrackId = emptyMap())
@@ -310,7 +313,7 @@ class SinglePeerConnectionTransportTest {
     @Test
     fun trackIdForReceiverTakesLatestAnswerMapping() = runTest {
         val transport = transport()
-        val receiver = receiverForMid("0")
+        val receiver = transport.receiverForMid("0")
 
         transport.applyServerAnswer(answer("first"), offerId = 7, midToTrackId = mapOf("0" to "TR_a"))
         transport.applyServerAnswer(answer("second"), offerId = 8, midToTrackId = mapOf("0" to "TR_b"))
@@ -321,7 +324,7 @@ class SinglePeerConnectionTransportTest {
     @Test
     fun staleAnswerLeavesMappingUntouched() = runTest {
         val transport = transport()
-        val receiver = receiverForMid("0")
+        val receiver = transport.receiverForMid("0")
         transport.applyServerAnswer(answer("current"), offerId = 7, midToTrackId = mapOf("0" to "TR_a"))
         doReturn(true).whenever(publisher).isStaleAnswer(6)
 

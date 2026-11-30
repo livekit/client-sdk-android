@@ -28,6 +28,14 @@ internal class DuplexTransportObserver(engine: RTCEngine, client: SignalClient, 
     PublisherTransportObserver(engine, client, rtcThreadToken) {
 
     override fun onTrack(transceiver: RtpTransceiver?) {
+        // libwebrtc reports a transceiver here before it reports the same receiver through
+        // onAddTrack, so the media section is recorded before this callback returns.
+        val mid = transceiver?.mid
+        val receiverId = transceiver?.receiver?.id()
+        if (mid != null && receiverId != null) {
+            engine.setReceiverMid(receiverId, mid)
+        }
+
         when (transceiver?.mediaType) {
             MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO -> LKLog.v { "peerconn started receiving audio" }
             MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO -> LKLog.v { "peerconn started receiving video" }

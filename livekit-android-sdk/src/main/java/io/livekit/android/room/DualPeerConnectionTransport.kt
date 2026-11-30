@@ -99,6 +99,10 @@ internal class DualPeerConnectionTransport(
         return publisher.setRemoteDescription(answer, offerId)
     }
 
+    override fun setReceiverMid(receiverId: String, mid: String) {
+        // Not needed for dual transport.
+    }
+
     override fun trackIdForReceiver(receiver: RtpReceiver): String? {
         return null
     }

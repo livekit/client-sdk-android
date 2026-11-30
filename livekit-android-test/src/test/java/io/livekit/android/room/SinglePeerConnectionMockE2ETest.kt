@@ -19,12 +19,19 @@ package io.livekit.android.room
 import io.livekit.android.ConnectOptions
 import io.livekit.android.events.RoomEvent
 import io.livekit.android.room.participant.RemoteParticipant
+import io.livekit.android.room.track.LocalVideoTrack
+import io.livekit.android.room.track.LocalVideoTrackOptions
 import io.livekit.android.room.track.Track
+import io.livekit.android.room.track.VideoCaptureParameter
 import io.livekit.android.room.util.SignalUrlBuilder
 import io.livekit.android.test.MockE2ETest
 import io.livekit.android.test.events.EventCollector
 import io.livekit.android.test.mock.MockAudioStreamTrack
+import io.livekit.android.test.mock.MockEglBase
 import io.livekit.android.test.mock.MockMediaStream
+import io.livekit.android.test.mock.MockRTCThreadToken
+import io.livekit.android.test.mock.MockVideoCapturer
+import io.livekit.android.test.mock.MockVideoStreamTrack
 import io.livekit.android.test.mock.TestData
 import io.livekit.android.test.mock.createMediaStreamId
 import io.livekit.android.test.util.toPBByteString
@@ -38,6 +45,7 @@ import livekit.LivekitRtc
 import livekit.org.webrtc.MediaStreamTrack
 import livekit.org.webrtc.PeerConnection
 import livekit.org.webrtc.RtpTransceiver
+import livekit.org.webrtc.VideoSource
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -45,6 +53,8 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.mockito.Mockito.mock
+import org.mockito.Mockito.verify
 import org.mockito.kotlin.whenever
 import org.robolectric.RobolectricTestRunner
 import java.util.Base64
@@ -268,15 +278,62 @@ class SinglePeerConnectionMockE2ETest : MockE2ETest() {
     }
 
     /**
-     * Has the peer connection report the track on [transceiver]'s receiver. The stream ID
-     * names the participant but no track SID, so only the answer's mapping can resolve it.
+     * Has the peer connection report [transceiver] as receiving and then the track on its
+     * receiver, in the order libwebrtc does. The stream ID names the participant but no track
+     * SID, so only the answer's mapping can resolve it.
      */
-    private fun TestScope.reportTrack(transceiver: RtpTransceiver) {
-        publisherPeerConnection().observer?.onAddTrack(
+    private fun reportReceiving(transceiver: RtpTransceiver) {
+        val observer = publisherPeerConnection().observer
+        observer?.onTrack(transceiver)
+        observer?.onAddTrack(
             transceiver.receiver,
             arrayOf(MockMediaStream(id = createMediaStreamId(TestData.REMOTE_PARTICIPANT.sid, "stream"))),
         )
+    }
+
+    private fun TestScope.reportTrack(transceiver: RtpTransceiver) {
+        reportReceiving(transceiver)
         advanceUntilIdle()
+    }
+
+    private fun createLocalVideoTrack() = LocalVideoTrack(
+        capturer = MockVideoCapturer(),
+        source = mock(VideoSource::class.java),
+        name = "",
+        options = LocalVideoTrackOptions(
+            isScreencast = false,
+            deviceId = null,
+            position = null,
+            captureParams = VideoCaptureParameter(width = 1280, height = 720, maxFps = 30),
+        ),
+        rtcTrack = MockVideoStreamTrack(),
+        peerConnectionFactory = component.peerConnectionFactory(),
+        context = context,
+        eglBase = MockEglBase(),
+        defaultsManager = DefaultsManager(),
+        trackFactory = mock(LocalVideoTrack.Factory::class.java),
+        rtcThreadToken = MockRTCThreadToken(),
+    )
+
+    @Test
+    fun unpublishAfterRemoteTrackStopsVideoTransceiver() = runTest {
+        connectSinglePeerConnection()
+        simulateMessageFromServer(TestData.PARTICIPANT_JOIN)
+        val remoteParticipant = room.getParticipantBySid(TestData.REMOTE_PARTICIPANT.sid) as RemoteParticipant
+        val receiving = addReceivingAudioSection()
+        val videoTrack = createLocalVideoTrack()
+        room.localParticipant.publishVideoTrack(videoTrack)
+        val sending = publisherPeerConnection().transceivers.single {
+            it.direction == RtpTransceiver.RtpTransceiverDirection.SEND_ONLY
+        }
+        publisherPeerConnection().disposesTransceiversOnGet = true
+        answerLastOffer(midToTrackId = mapOf("0" to TestData.REMOTE_AUDIO_TRACK.sid))
+        reportTrack(receiving)
+        assertNotNull(remoteParticipant.getTrackPublication(Track.Source.MICROPHONE)?.track)
+
+        room.localParticipant.unpublishTrack(videoTrack)
+
+        verify(sending).stopInternal()
     }
 
     @Test
@@ -355,10 +412,7 @@ class SinglePeerConnectionMockE2ETest : MockE2ETest() {
         val collector = EventCollector(room.events, coroutineRule.scope)
         answerLastOffer(midToTrackId = mapOf("0" to TestData.REMOTE_AUDIO_TRACK.sid))
 
-        publisherPeerConnection().observer?.onAddTrack(
-            transceiver.receiver,
-            arrayOf(MockMediaStream(id = createMediaStreamId(TestData.REMOTE_PARTICIPANT.sid, "stream"))),
-        )
+        reportReceiving(transceiver)
         runCurrent()
         simulateMessageFromServer(TestData.PARTICIPANT_JOIN)
         advanceUntilIdle()
