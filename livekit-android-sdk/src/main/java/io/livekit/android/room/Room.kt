@@ -332,6 +332,14 @@ constructor(
      * Options for end-to-end encryption. Must be setup prior to [connect].
      *
      * If null, e2ee will be disabled.
+     *
+     * To use AES-256-GCM frame keys instead of the default AES-128-GCM, pass a key size to the
+     * key provider. All participants in the room must use the same key size.
+     * ```
+     * val keyProvider = BaseKeyProvider(keySize = KeyProviderKeySize.BITS_256)
+     * keyProvider.setSharedKey("my-shared-key")
+     * room.e2eeOptions = E2EEOptions(keyProvider = keyProvider)
+     * ```
      */
     var e2eeOptions: E2EEOptions? = null
 
@@ -1309,31 +1317,12 @@ constructor(
             return
         }
 
-        attachTrack(participant, receiver, track, trackSid!!)
-    }
-
-    /**
-     * @suppress
-     */
-    override fun onTrackBound(receiver: RtpReceiver, track: MediaStreamTrack, trackSid: String): Boolean {
-        val participant = remoteParticipants.values.firstOrNull { it.getTrackPublication(trackSid) != null }
-        if (participant == null) {
-            LKLog.d { "no publication yet for bound track $trackSid" }
-            return false
-        }
-        attachTrack(participant, receiver, track, trackSid)
-        return true
-    }
-
-    private fun attachTrack(participant: RemoteParticipant, receiver: RtpReceiver, track: MediaStreamTrack, trackSid: String) {
-        if (participant.getTrackPublication(trackSid)?.track?.rtcTrack === track) {
-            return
-        }
+        val statsGetter = engine.createStatsGetter(receiver)
         participant.addSubscribedMediaTrack(
             track,
-            trackSid,
+            trackSid!!,
             autoManageVideo = adaptiveStream,
-            statsGetter = engine.createStatsGetter(receiver),
+            statsGetter = statsGetter,
             receiver = receiver,
         )
     }
@@ -1376,8 +1365,6 @@ constructor(
                 }
             }
         }
-        // A track can be bound before the update that announces its publication.
-        engine.attachBoundTracks()
     }
 
     /**
