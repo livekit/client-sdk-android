@@ -1015,6 +1015,10 @@ constructor(
                 listener?.onDataTrackSubscriberHandles(encoded)
             }
 
+            LivekitRtc.SignalResponse.MessageCase.DATA_TRACK_DEMAND_UPDATE -> {
+                // TODO
+            }
+
             LivekitRtc.SignalResponse.MessageCase.STORE_DATA_BLOB_RESPONSE -> {
                 dataBlobCompleters.remove(response.storeDataBlobResponse.requestId)
                     ?.complete(ByteArray(0))
