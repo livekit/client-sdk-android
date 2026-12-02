@@ -103,6 +103,7 @@ internal interface Transport {
     /**
      * @return the track ID the server mapped to the media section [receiver] receives on, or null
      * if there is no mapping and the track ID has to come from the track's stream instead.
+     * [close] does not clear the mapping, so a receiver resolves the same way after it.
      */
     fun trackIdForReceiver(receiver: RtpReceiver): String?
 

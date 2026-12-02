@@ -19,6 +19,7 @@ package io.livekit.android.room
 import io.livekit.android.test.mock.MockRTCThreadToken
 import io.livekit.android.webrtc.peerconnection.RTCThreadToken
 import io.livekit.android.webrtc.peerconnection.executeBlockingOnRTCThread
+import io.livekit.android.webrtc.peerconnection.executeOnRTCThread
 import livekit.LivekitRtc.SignalTarget
 import livekit.org.webrtc.IceCandidate
 import livekit.org.webrtc.MediaStream
@@ -38,6 +39,7 @@ import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
+import java.util.concurrent.CountDownLatch
 
 class DuplexTransportObserverTest {
 
@@ -176,6 +178,21 @@ class DuplexTransportObserverTest {
         val order = inOrder(engine, engineListener)
         order.verify(engine).setReceiverMid("receiver", "1")
         order.verify(engineListener).onAddTrack(receiver, track, streams)
+    }
+
+    @Test
+    fun transceiverIsReadWhenItIsReported() {
+        whenever(receiver.id()).thenReturn("receiver")
+        val transceiver = receivingTransceiver(receiver, mid = "1")
+        val rtcThreadHeld = CountDownLatch(1)
+        executeOnRTCThread(MockRTCThreadToken()) { rtcThreadHeld.await() }
+
+        observer.onTrack(transceiver)
+        whenever(transceiver.mid).thenReturn("2")
+        rtcThreadHeld.countDown()
+        flushRTCThread()
+
+        verify(engine).setReceiverMid("receiver", "1")
     }
 
     @Test
