@@ -1,0 +1,173 @@
+/*
+ * Copyright 2026 LiveKit, Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package io.livekit.android.room
+
+import io.livekit.android.test.MockE2ETest
+import io.livekit.android.test.mock.TestData
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.TestCoroutineScheduler
+import livekit.LivekitModels
+import livekit.LivekitRtc
+import org.junit.Assert.assertEquals
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.shadows.ShadowSystemClock
+import java.io.IOException
+import java.time.Duration
+
+/**
+ * A resume keeps the peer connections, the published tracks and the buffered reliable messages,
+ * so a signalling blip should cost another resume rather than a rebuild of everything. It is the
+ * server, not an attempt counter, that bounds how long that stays true: once it drops the
+ * participant there is nothing left to resume onto.
+ */
+@ExperimentalCoroutinesApi
+@RunWith(RobolectricTestRunner::class)
+class ResumeWindowMockE2ETest : MockE2ETest() {
+
+    /** Whether the signal socket currently being opened is a resume rather than a fresh join. */
+    private fun isResumeAttempt(): Boolean =
+        wsFactory.request.url.queryParameter(SignalClient.CONNECT_QUERY_RECONNECT) == "1"
+
+    /** Accepts the in-flight socket and answers it as the server would for its kind. */
+    private fun acceptSocket() {
+        wsFactory.listener.onOpen(wsFactory.ws, createOpenResponse(wsFactory.request))
+        if (isResumeAttempt()) {
+            simulateMessageFromServer(TestData.RECONNECT)
+        } else {
+            simulateMessageFromServer(TestData.JOIN)
+        }
+    }
+
+    /** Fails the in-flight socket at the transport level, leaving the peer connections alone. */
+    private fun failSocket() {
+        wsFactory.listener.onFailure(wsFactory.ws, IOException("simulated transport failure"), null)
+    }
+
+    /**
+     * Advances both clocks. `testScheduler` is what releases coroutine `delay`s, while the engine
+     * measures its resume window against `SystemClock.elapsedRealtime()`, which Robolectric keeps
+     * on a separate clock. Advancing only the first leaves the window permanently unexpired.
+     */
+    private fun advanceClocks(scheduler: TestCoroutineScheduler, millis: Long) {
+        ShadowSystemClock.advanceBy(Duration.ofMillis(millis))
+        scheduler.advanceTimeBy(millis)
+    }
+
+    @Test
+    fun aSignalFailureDuringResumeIsRetriedAsAnotherResume() = runTest {
+        connect()
+        disconnectPeerConnection()
+        advanceClocks(testScheduler, 1000)
+
+        assertEquals("first attempt should be a resume", true, isResumeAttempt())
+
+        // The socket died on its way up. The peer connections are untouched, so there is still a
+        // session to resume onto -- this must not cost a full rebuild.
+        failSocket()
+        advanceClocks(testScheduler, 1000)
+
+        assertEquals("a signalling failure must be retried as a resume", true, isResumeAttempt())
+    }
+
+    @Test
+    fun resumeStopsOnceTheServerWindowHasElapsed() = runTest {
+        connect()
+        disconnectPeerConnection()
+        advanceClocks(testScheduler, 1000)
+        assertEquals(true, isResumeAttempt())
+
+        // A real outage fails every attempt, not just the first. Keep the signal layer down and
+        // ride out the window the server gives a dropped participant; past it a resume names a
+        // participant that no longer exists and can only be rejected.
+        var attempts = 0
+        while (isResumeAttempt() && attempts < MAX_ATTEMPTS) {
+            failSocket()
+            advanceClocks(testScheduler, 2000)
+            attempts++
+        }
+
+        assertEquals(
+            "a resume past the server's window must escalate to a full reconnect",
+            false,
+            isResumeAttempt(),
+        )
+        assertEquals(
+            "the window, not the retry budget, should be what stops the resumes",
+            true,
+            attempts < MAX_ATTEMPTS,
+        )
+    }
+
+    @Test
+    fun aReconnectLeaveDuringResumeEscalatesTheNextAttempt() = runTest {
+        connect()
+        disconnectPeerConnection()
+        advanceClocks(testScheduler, 1000)
+        assertEquals(true, isResumeAttempt())
+
+        // How the server answers a resume it cannot honour: a RECONNECT leave. The participant is
+        // already gone, so resuming again would only be rejected a second time.
+        wsFactory.listener.onOpen(wsFactory.ws, createOpenResponse(wsFactory.request))
+        simulateMessageFromServer(
+            with(LivekitRtc.SignalResponse.newBuilder()) {
+                leave = with(LivekitRtc.LeaveRequest.newBuilder()) {
+                    action = LivekitRtc.LeaveRequest.Action.RECONNECT
+                    reason = LivekitModels.DisconnectReason.STATE_MISMATCH
+                    build()
+                }
+                build()
+            },
+        )
+        advanceClocks(testScheduler, 1000)
+
+        assertEquals(
+            "a RECONNECT leave must escalate the next attempt",
+            false,
+            isResumeAttempt(),
+        )
+    }
+
+    @Test
+    fun aResumeThatReachesSignalButNotMediaEscalates() = runTest {
+        connect()
+        disconnectPeerConnection()
+        advanceClocks(testScheduler, 1000)
+        assertEquals(true, isResumeAttempt())
+
+        // Signalling comes back, so the resume itself succeeds -- but the ICE restart never
+        // converges. An ICE restart has already been spent on these peer connections, so a
+        // further resume has nothing left to recover.
+        acceptSocket()
+        advanceClocks(testScheduler, ICE_CONNECT_TIMEOUT_MS + 2000L)
+
+        assertEquals(
+            "a resume whose media never connected must escalate",
+            false,
+            isResumeAttempt(),
+        )
+    }
+
+    private companion object {
+        /** Enough iterations to outlast the window, but short of the engine's retry budget. */
+        const val MAX_ATTEMPTS = 12
+
+        /** Mirrors RTCEngine.MAX_ICE_CONNECT_TIMEOUT_MS. */
+        const val ICE_CONNECT_TIMEOUT_MS = 20000L
+    }
+}

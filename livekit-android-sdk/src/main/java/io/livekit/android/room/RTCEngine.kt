@@ -664,6 +664,12 @@ internal constructor(
             val reconnectStartTime = SystemClock.elapsedRealtime()
             val reconnectPolicy = this@RTCEngine.reconnectPolicy
 
+            // Whether the next attempt may still resume. A resume keeps the peer connections, the
+            // published tracks and the buffered reliable messages, so it is worth more than the
+            // single try it used to get -- but only for as long as the server still has a
+            // participant to resume onto. See [RESUME_WINDOW_MS].
+            var mayResume = !forceFullReconnect
+
             for (retries in 0 until MAX_RECONNECT_RETRIES) {
                 // First try use previously valid url.
                 if (retries != 0) {
@@ -698,9 +704,25 @@ internal constructor(
                 LKLog.i { "Reconnecting to signal, attempt ${retries + 1}" }
                 delay(startDelay)
 
+                // A `RECONNECT` leave that landed while this episode was running is the server
+                // saying it has already dropped the participant, so there is nothing left to
+                // resume onto. Read here rather than only at the start of the episode: the leave
+                // routinely arrives *during* an attempt, which is how the server answers a resume
+                // it cannot honour.
+                if (fullReconnectOnNext) {
+                    fullReconnectOnNext = false
+                    mayResume = false
+                }
+
+                // Past the server's window the participant is gone and a resume can only be
+                // rejected, so stop spending attempts on it.
+                if (mayResume && SystemClock.elapsedRealtime() - reconnectStartTime > RESUME_WINDOW_MS) {
+                    LKLog.d { "Resume window elapsed, switching to full reconnect." }
+                    mayResume = false
+                }
+
                 val isFullReconnect = when (reconnectType) {
-                    // full reconnect after first try.
-                    ReconnectType.DEFAULT -> retries != 0 || forceFullReconnect
+                    ReconnectType.DEFAULT -> !mayResume
                     ReconnectType.FORCE_SOFT_RECONNECT -> false
                     ReconnectType.FORCE_FULL_RECONNECT -> true
                 }
@@ -747,7 +769,12 @@ internal constructor(
                     } catch (e: Exception) {
                         e.rethrowIfCancellationSignal()
                         LKLog.w(e) { "Error during reconnection." }
-                        // ws reconnect failed, retry.
+                        // The signal socket failed, which says nothing about the peer connections:
+                        // they are untouched, and unless the media transport failed too the server
+                        // has not started the timer that drops the participant. So leave
+                        // `mayResume` set and try to resume again -- the window check above is what
+                        // bounds it. Escalating here instead, as this used to, rebuilt both peer
+                        // connections and republished every track over a single lost packet.
                         continue
                     }
 
@@ -801,6 +828,14 @@ internal constructor(
                     incomingDataTrackManager.resendSubscriptionUpdates()
                     listener?.onPostReconnect(isFullReconnect)
                     return@launch
+                }
+
+                // The signal side came back but the media transport did not. An ICE restart has
+                // already been tried on these peer connections and did not converge, so there is
+                // nothing a further resume could recover -- rebuild them instead.
+                if (!isFullReconnect) {
+                    LKLog.d { "Resume reached signal but not media, escalating to full reconnect." }
+                    mayResume = false
                 }
 
                 // Didn't manage to reconnect, check if should continue to next attempt.
@@ -1303,6 +1338,22 @@ internal constructor(
         internal const val MAX_DATA_PACKET_SIZE = 64 * 1024 - 1 // 64 KB
         private const val MAX_RECONNECT_RETRIES = 30
         private const val MAX_RECONNECT_TIMEOUT = 60 * 1000
+
+        /**
+         * Maximum time from the start of a reconnect episode during which resume
+         * is attempted. After this window, all attempts use full reconnect.
+         *
+         * When media transport fails, the server typically removes the participant
+         * after roughly 20 seconds, including ICE timeouts. We use 10 seconds to
+         * account for differences in when the client and server detect the failure.
+         *
+         * A shorter window may unnecessarily rebuild a resumable session, while
+         * a longer window may result in a rejected resume attempt.
+         *
+         * Note: Signaling-only failures do not trigger server-side participant
+         * cleanup, so the participant may remain resumable beyond this window.
+         */
+        private const val RESUME_WINDOW_MS = 10 * 1000
         private const val MAX_ICE_CONNECT_TIMEOUT_MS = 20000
 
         private const val DATA_CHANNEL_LOW_THRESHOLD = 2 * 1024 * 1024 // 2 MB
