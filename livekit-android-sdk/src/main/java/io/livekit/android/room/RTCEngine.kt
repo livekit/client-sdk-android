@@ -1742,6 +1742,13 @@ internal constructor(
         return transport?.trackIdForReceiver(receiver)
     }
 
+    /**
+     * Records that the receiver [receiverId] receives on the media section [mid].
+     */
+    internal fun setReceiverMid(receiverId: String, mid: String) {
+        transport?.setReceiverMid(receiverId, mid)
+    }
+
     fun createStatsGetter(receiver: RtpReceiver): RTCStatsGetter {
         val p = transport?.subscriber
         return { statsCallback: RTCStatsCollectorCallback ->
