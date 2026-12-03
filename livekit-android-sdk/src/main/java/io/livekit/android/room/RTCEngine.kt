@@ -783,8 +783,12 @@ internal constructor(
                         // they are untouched, and unless the media transport failed too the server
                         // has not started the timer that drops the participant. So leave
                         // `mayResume` set and try to resume again -- the window check above is what
-                        // bounds it. Escalating here instead, as this used to, rebuilt both peer
-                        // connections and republished every track over a single lost packet.
+                        // bounds it.
+                        //
+                        // This helps for failures that surface quickly: a refused connection while
+                        // a node drains, a DNS failure, a TLS error. A resume that hangs instead is
+                        // unaffected, because SIGNAL_CONNECT_TIMEOUT matches RESUME_WINDOW_MS, so
+                        // the window has already elapsed by the time it gives up.
                         continue
                     }
 
