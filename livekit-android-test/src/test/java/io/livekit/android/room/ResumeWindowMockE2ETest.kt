@@ -177,21 +177,7 @@ class ResumeWindowMockE2ETest : MockE2ETest() {
         setRegionUrlProviderTesting(true)
         try {
             connect()
-            component.rtcEngine().regionUrlProvider = RegionUrlProvider(
-                URI(TestData.EXAMPLE_URL),
-                "token",
-                OkHttpClient(),
-                Json { ignoreUnknownKeys = true },
-            ).apply {
-                setServerReportedRegions(
-                    RegionSettings(
-                        listOf(
-                            RegionInfo("a", "https://regiona.livekit.cloud", 1),
-                            RegionInfo("b", "https://regionb.livekit.cloud", 2),
-                        ),
-                    ),
-                )
-            }
+            component.rtcEngine().regionUrlProvider = regionProviderWithTwoRegions()
             val originalHost = wsFactory.request.url.host
 
             disconnectPeerConnection()
@@ -221,6 +207,72 @@ class ResumeWindowMockE2ETest : MockE2ETest() {
         } finally {
             setRegionUrlProviderTesting(false)
         }
+    }
+
+    /**
+     * Once a full reconnect has failed over, the session lives on the new region. A later episode
+     * has to resume against that one -- resuming against the url the room was originally dialled
+     * with names a participant that is not there, and the engine has to wait out the whole window
+     * before rebuilding a session that was resumable the entire time.
+     */
+    @Test
+    fun aLaterEpisodeResumesAgainstTheRegionItFailedOverTo() = runTest {
+        setRegionUrlProviderTesting(true)
+        try {
+            connect()
+            component.rtcEngine().regionUrlProvider = regionProviderWithTwoRegions()
+            val originalHost = wsFactory.request.url.host
+
+            // Episode 1: ride out the window so it escalates, then let the full reconnect land on
+            // the next region.
+            disconnectPeerConnection()
+            advanceClocks(testScheduler, 1000)
+            var attempts = 0
+            while (isResumeAttempt() && attempts < MAX_ATTEMPTS) {
+                failSocket()
+                advanceClocks(testScheduler, 2000)
+                attempts++
+            }
+            assertEquals(false, isResumeAttempt())
+            assertEquals("regiona.livekit.cloud", wsFactory.request.url.host)
+            acceptSocket()
+            connectPeerConnection()
+            advanceClocks(testScheduler, 1000)
+
+            // Episode 2: the session is on regiona now, so that is what a resume must target.
+            disconnectPeerConnection()
+            advanceClocks(testScheduler, 1000)
+
+            assertEquals(true, isResumeAttempt())
+            assertEquals(
+                "a resume must target the region the session actually lives on",
+                "regiona.livekit.cloud",
+                wsFactory.request.url.host,
+            )
+            assertEquals(
+                "it must not fall back to the url the room was originally dialled with",
+                false,
+                wsFactory.request.url.host == originalHost,
+            )
+        } finally {
+            setRegionUrlProviderTesting(false)
+        }
+    }
+
+    private fun regionProviderWithTwoRegions() = RegionUrlProvider(
+        URI(TestData.EXAMPLE_URL),
+        "token",
+        OkHttpClient(),
+        Json { ignoreUnknownKeys = true },
+    ).apply {
+        setServerReportedRegions(
+            RegionSettings(
+                listOf(
+                    RegionInfo("a", "https://regiona.livekit.cloud", 1),
+                    RegionInfo("b", "https://regionb.livekit.cloud", 2),
+                ),
+            ),
+        )
     }
 
     private companion object {

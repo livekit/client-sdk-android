@@ -349,6 +349,12 @@ internal constructor(
         }
         ensureActive()
 
+        // The session now lives at this url, which is not necessarily the one it started on: a
+        // full reconnect may have failed over to another region. Record it so the next episode
+        // starts from here. A resume names a participant that only exists on this node, so
+        // resuming against the url the room was originally dialled with cannot succeed.
+        sessionUrl = url
+
         if (joinResponse.hasParticipant()) {
             localParticipantIdentity = joinResponse.participant.identity
         }
