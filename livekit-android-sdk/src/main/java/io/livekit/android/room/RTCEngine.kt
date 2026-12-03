@@ -671,16 +671,6 @@ internal constructor(
             var mayResume = !forceFullReconnect
 
             for (retries in 0 until MAX_RECONNECT_RETRIES) {
-                // First try use previously valid url.
-                if (retries != 0) {
-                    try {
-                        url = regionUrlProvider?.getNextBestRegionUrl() ?: url
-                    } catch (e: Exception) {
-                        e.rethrowIfCancellationSignal()
-                        LKLog.d(e) { "Exception while getting next best region url while reconnecting." }
-                    }
-                }
-
                 ensureActive()
                 if (retries != 0) {
                     yield()
@@ -725,6 +715,20 @@ internal constructor(
                     ReconnectType.DEFAULT -> !mayResume
                     ReconnectType.FORCE_SOFT_RECONNECT -> false
                     ReconnectType.FORCE_FULL_RECONNECT -> true
+                }
+
+                // A resume names a participant that only exists on the node its session was
+                // established on, so it has to go back to the same url. Failing over to another
+                // region belongs to a full reconnect, which brings up a new session and can be
+                // served anywhere. Mirrors client-sdk-js, where only restartConnection() takes a
+                // region url while resumeConnection() always reuses the connected one.
+                if (isFullReconnect && retries != 0) {
+                    try {
+                        url = regionUrlProvider?.getNextBestRegionUrl() ?: url
+                    } catch (e: Exception) {
+                        e.rethrowIfCancellationSignal()
+                        LKLog.d(e) { "Exception while getting next best region url while reconnecting." }
+                    }
                 }
 
                 var lastMessageSeq: Int? = null

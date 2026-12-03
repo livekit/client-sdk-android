@@ -20,14 +20,17 @@ import io.livekit.android.test.MockE2ETest
 import io.livekit.android.test.mock.TestData
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.TestCoroutineScheduler
+import kotlinx.serialization.json.Json
 import livekit.LivekitModels
 import livekit.LivekitRtc
+import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.shadows.ShadowSystemClock
 import java.io.IOException
+import java.net.URI
 import java.time.Duration
 
 /**
@@ -161,6 +164,63 @@ class ResumeWindowMockE2ETest : MockE2ETest() {
             false,
             isResumeAttempt(),
         )
+    }
+
+    /**
+     * A resume names a participant that only exists on one node, so every resume has to go back to
+     * the url its session was established on. Only a full reconnect, which brings up a new session,
+     * may fail over to another region. Before resumes could repeat there was nothing to get wrong
+     * here: the second attempt was always a full reconnect, so advancing the region was free.
+     */
+    @Test
+    fun resumesKeepTheirUrlWhileFullReconnectsFailOver() = runTest {
+        setRegionUrlProviderTesting(true)
+        try {
+            connect()
+            component.rtcEngine().regionUrlProvider = RegionUrlProvider(
+                URI(TestData.EXAMPLE_URL),
+                "token",
+                OkHttpClient(),
+                Json { ignoreUnknownKeys = true },
+            ).apply {
+                setServerReportedRegions(
+                    RegionSettings(
+                        listOf(
+                            RegionInfo("a", "https://regiona.livekit.cloud", 1),
+                            RegionInfo("b", "https://regionb.livekit.cloud", 2),
+                        ),
+                    ),
+                )
+            }
+            val originalHost = wsFactory.request.url.host
+
+            disconnectPeerConnection()
+            advanceClocks(testScheduler, 1000)
+            assertEquals(true, isResumeAttempt())
+            assertEquals("the first resume must use the connected url", originalHost, wsFactory.request.url.host)
+
+            failSocket()
+            advanceClocks(testScheduler, 1000)
+            assertEquals(true, isResumeAttempt())
+            assertEquals("a repeated resume must not move region", originalHost, wsFactory.request.url.host)
+
+            // Ride the window out; the full reconnect that follows is free to fail over.
+            var attempts = 0
+            while (isResumeAttempt() && attempts < MAX_ATTEMPTS) {
+                failSocket()
+                advanceClocks(testScheduler, 2000)
+                attempts++
+            }
+
+            assertEquals(false, isResumeAttempt())
+            assertEquals(
+                "a full reconnect should fail over to the next region",
+                "regiona.livekit.cloud",
+                wsFactory.request.url.host,
+            )
+        } finally {
+            setRegionUrlProviderTesting(false)
+        }
     }
 
     private companion object {
