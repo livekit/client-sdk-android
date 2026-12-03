@@ -1,5 +1,14 @@
 # client-sdk-android
 
+## 2.31.1
+
+### Patch Changes
+
+- Fix `IllegalStateException` from a published video track in single peer connection mode once a remote track has been received. Resolving the remote track read the peer connection's transceivers, which disposes the transceivers that local tracks hold, so unpublishing the video track or reading its stats threw. The media section of a received track is now taken from the track callback instead. - [#1082](https://github.com/livekit/client-sdk-android/pull/1082) ([@changt](https://github.com/changt))
+- Update libwebrtc to 150.7871.08. It reports a received track again when a media section that is already receiving gains a stream, so the SDK no longer scans the receivers after each answer in single peer connection mode. - [#1078](https://github.com/livekit/client-sdk-android/pull/1078) ([@changt](https://github.com/changt))
+  
+  This version also drops encrypted frames that are too short to decrypt, keeps the H.264 PPS id readable in E2EE keyframes, and fixes a native observer leak in `FrameCryptor.setObserver`.
+
 ## 2.31.0
 
 ### Minor Changes
