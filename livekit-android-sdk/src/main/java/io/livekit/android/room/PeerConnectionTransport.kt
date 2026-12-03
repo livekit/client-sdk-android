@@ -36,6 +36,7 @@ import io.livekit.android.webrtc.SdpExt
 import io.livekit.android.webrtc.SdpFmtp
 import io.livekit.android.webrtc.getExts
 import io.livekit.android.webrtc.getFmtps
+import io.livekit.android.webrtc.ensureStereoOpus
 import io.livekit.android.webrtc.getMsid
 import io.livekit.android.webrtc.getRtps
 import io.livekit.android.webrtc.isConnected
@@ -392,13 +393,17 @@ constructor(
 
     /** Applies an answer accepting Opus NACK only on the MIDs that offered it. */
     suspend fun setAnswerWithOpusNack(answer: SessionDescription, offer: SessionDescription): Either<SessionDescription, String?> {
-        val munged = mungeOpusNackForAnswer(answer.description, offer.description, sdpFactory)
-        if (munged != answer.description) {
-            val description = SessionDescription(answer.type, munged)
+        val stereoAnswer = answer.ensureStereoOpus(offer)
+        val munged = mungeOpusNackForAnswer(stereoAnswer.description, offer.description, sdpFactory)
+        if (munged != stereoAnswer.description) {
+            val description = SessionDescription(stereoAnswer.type, munged)
             val result = withPeerConnection { setLocalDescription(description) }
             if (result is Either.Left) return Either.Left(description)
-            LKLog.w { "Opus NACK answer rejected, falling back to original SDP" }
+            LKLog.w { "Opus NACK answer rejected, falling back to stereo SDP" }
         }
+        val stereoResult = withPeerConnection { setLocalDescription(stereoAnswer) }
+        if (stereoResult is Either.Left) return Either.Left(stereoAnswer)
+        LKLog.w { "Stereo answer rejected, falling back to original SDP" }
         return when (val result = withPeerConnection { setLocalDescription(answer) }) {
             is Either.Left -> Either.Left(answer)
             is Either.Right -> result
