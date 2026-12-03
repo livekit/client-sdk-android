@@ -188,6 +188,14 @@ internal constructor(
     @Volatile
     private var fullReconnectOnNext = false
 
+    /**
+     * Whether the server has turned resume off for this client, from the `ClientConfiguration` on
+     * the most recent join or reconnect response. A deployment that cannot serve resumes says so
+     * here, and sending one anyway only earns a rejection.
+     */
+    @Volatile
+    private var serverDisabledResume = false
+
     internal var reconnectPolicy: ReconnectPolicy = DefaultReconnectPolicy()
 
     private val pendingTrackResolvers: MutableMap<String, Continuation<LivekitModels.TrackInfo>> =
@@ -354,6 +362,11 @@ internal constructor(
         // starts from here. A resume names a participant that only exists on this node, so
         // resuming against the url the room was originally dialled with cannot succeed.
         sessionUrl = url
+
+        // An absent ClientConfiguration yields the default instance, whose resumeConnection is
+        // UNSET rather than DISABLED, so this needs no presence check.
+        serverDisabledResume =
+            joinResponse.clientConfiguration.resumeConnection == LivekitModels.ClientConfigSetting.DISABLED
 
         if (joinResponse.hasParticipant()) {
             localParticipantIdentity = joinResponse.participant.identity
@@ -710,6 +723,14 @@ internal constructor(
                     mayResume = false
                 }
 
+                // The server can turn resume off for this client in its ClientConfiguration.
+                // Checked each iteration so a setting that arrives on a reconnect response takes
+                // effect too.
+                if (mayResume && serverDisabledResume) {
+                    LKLog.d { "Server disabled resume, using full reconnect." }
+                    mayResume = false
+                }
+
                 // Past the server's window the participant is gone and a resume can only be
                 // rejected, so stop spending attempts on it.
                 if (mayResume && SystemClock.elapsedRealtime() - reconnectStartTime > RESUME_WINDOW_MS) {
@@ -772,6 +793,8 @@ internal constructor(
                             val rtcConfig = makeRTCConfig(Either.Right(reconnectResponse), connectOptions)
                             transport?.updateRTCConfig(rtcConfig)
                             lastMessageSeq = reconnectResponse.lastMessageSeq
+                            serverDisabledResume = reconnectResponse.clientConfiguration.resumeConnection ==
+                                LivekitModels.ClientConfigSetting.DISABLED
                         } else {
                             LKLog.w { "Did not receive reconnect response" }
                         }
@@ -819,6 +842,17 @@ internal constructor(
                     break
                 }
 
+                // The socket can come back and then close again while ICE is recovering. Media
+                // connecting afterwards would otherwise finish this episode with no signalling at
+                // all, and the close that killed it found this job still running and returned.
+                // Recovering is a signal-level failure like any other, so the peer connections are
+                // still worth resuming onto -- leave `mayResume` alone and take another attempt.
+                // Mirrors the re-check client-sdk-js does before declaring a resume done.
+                if (!client.isConnected) {
+                    LKLog.w { "Signal connection severed during reconnect, retrying." }
+                    continue
+                }
+
                 val connected = transport?.isConnected(hasPublished) == true
                 if ((connectionState == ConnectionState.CONNECTED || connectionState == ConnectionState.RESUMING) && connected
                 ) {
@@ -864,9 +898,17 @@ internal constructor(
         }
 
         reconnectingJob = job
-        job.invokeOnCompletion {
+        job.invokeOnCompletion { cause ->
             if (reconnectingJob == job) {
                 reconnectingJob = null
+            }
+            // A `RECONNECT` leave can land while this job is finishing its post-reconnect work.
+            // The socket close that follows finds the job still active and returns, so nothing
+            // else would pick the request up. Dispatch it here, once the job is clear -- any
+            // earlier and reconnect() would bail on the job that is making the call.
+            if (cause == null && fullReconnectOnNext && !isClosed) {
+                LKLog.d { "Full reconnect requested during recovery, dispatching." }
+                reconnect()
             }
         }
     }

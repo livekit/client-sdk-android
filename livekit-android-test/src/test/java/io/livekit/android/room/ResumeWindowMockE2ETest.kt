@@ -259,6 +259,66 @@ class ResumeWindowMockE2ETest : MockE2ETest() {
         }
     }
 
+    /**
+     * The server can turn resume off for a client in its `ClientConfiguration`. Sending one anyway
+     * only earns a rejection, and now that resumes repeat it would earn several.
+     */
+    @Test
+    fun aServerThatDisablesResumeGetsAFullReconnect() = runTest {
+        connect(
+            joinResponse = with(TestData.JOIN.toBuilder()) {
+                join = with(join.toBuilder()) {
+                    clientConfiguration = with(LivekitModels.ClientConfiguration.newBuilder()) {
+                        resumeConnection = LivekitModels.ClientConfigSetting.DISABLED
+                        build()
+                    }
+                    build()
+                }
+                build()
+            },
+        )
+
+        disconnectPeerConnection()
+        advanceClocks(testScheduler, 1000)
+
+        assertEquals(
+            "a server that disabled resume must not be sent one",
+            false,
+            isResumeAttempt(),
+        )
+    }
+
+    /**
+     * A socket that comes back and then closes again while ICE is recovering must not finish the
+     * episode: the close finds the reconnect job still running and returns, so declaring success
+     * here would leave the room connected with no signalling at all.
+     */
+    @Test
+    fun signalSeveredWhileMediaRecoversDoesNotFinishTheEpisode() = runTest {
+        connect()
+        disconnectPeerConnection()
+        advanceClocks(testScheduler, 1000)
+        assertEquals(true, isResumeAttempt())
+
+        // The resume's socket comes up and answers...
+        acceptSocket()
+        val severedSocket = wsFactory.ws
+
+        // ...then dies while ICE is still recovering, and media connects afterwards. The close
+        // finds the reconnect job still running and returns, so only the job itself can notice.
+        wsFactory.listener.onClosed(wsFactory.ws, 1001, "severed")
+        connectPeerConnection()
+        advanceClocks(testScheduler, 2000)
+
+        assertEquals(
+            "the episode must take another attempt rather than declare itself recovered",
+            false,
+            identical(wsFactory.ws, severedSocket),
+        )
+    }
+
+    private fun identical(a: Any?, b: Any?) = a === b
+
     private fun regionProviderWithTwoRegions() = RegionUrlProvider(
         URI(TestData.EXAMPLE_URL),
         "token",
