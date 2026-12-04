@@ -49,11 +49,11 @@ import org.junit.Assert.assertNotNull
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.mockito.Mockito
-import org.robolectric.RobolectricTestRunner
+import org.robolectric.ParameterizedRobolectricTestRunner
 
 @ExperimentalCoroutinesApi
-@RunWith(RobolectricTestRunner::class)
-class RoomMockE2ETest : MockE2ETest() {
+@RunWith(ParameterizedRobolectricTestRunner::class)
+class RoomMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePeerConnection) {
 
     @Test
     fun connectTest() = runTest {

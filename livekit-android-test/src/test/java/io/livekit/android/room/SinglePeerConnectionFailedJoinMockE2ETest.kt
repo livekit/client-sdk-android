@@ -108,7 +108,9 @@ class SinglePeerConnectionFailedJoinMockE2ETest : MockE2ETest() {
         val earlyPublisher = peerConnections().single()
 
         val secondJoin = coroutineRule.scope.launch {
-            runCatching { engine.join(TestData.EXAMPLE_URL, "token", ConnectOptions(), RoomOptions()) }
+            runCatching {
+                engine.join(TestData.EXAMPLE_URL, "token", ConnectOptions(singlePeerConnection = false), RoomOptions())
+            }
         }
         runCurrent()
 

@@ -17,11 +17,8 @@
 package io.livekit.android.room.datastream
 
 import com.google.protobuf.ByteString
-import io.livekit.android.room.RTCEngine
 import io.livekit.android.test.MockE2ETest
 import io.livekit.android.test.assert.assertIsClass
-import io.livekit.android.test.mock.MockDataChannel
-import io.livekit.android.test.mock.MockPeerConnection
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.currentCoroutineContext
@@ -35,16 +32,17 @@ import livekit.org.webrtc.DataChannel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.ParameterizedRobolectricTestRunner
 import java.nio.ByteBuffer
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class RoomIncomingDataStreamMockE2ETest : MockE2ETest() {
+@RunWith(ParameterizedRobolectricTestRunner::class)
+class RoomIncomingDataStreamMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePeerConnection) {
     @Test
     fun dataStream() = runTest {
         connect()
-        val subPeerConnection = component.rtcEngine().getSubscriberPeerConnection() as MockPeerConnection
-        val subDataChannel = MockDataChannel(RTCEngine.RELIABLE_DATA_CHANNEL_LABEL)
-        subPeerConnection.observer?.onDataChannel(subDataChannel)
+        val subDataChannel = openIncomingDataChannel()
 
         val scope = CoroutineScope(currentCoroutineContext())
         val collectedData = mutableListOf<ByteArray>()
@@ -70,9 +68,7 @@ class RoomIncomingDataStreamMockE2ETest : MockE2ETest() {
     @Test
     fun textStream() = runTest {
         connect()
-        val subPeerConnection = component.rtcEngine().getSubscriberPeerConnection() as MockPeerConnection
-        val subDataChannel = MockDataChannel(RTCEngine.RELIABLE_DATA_CHANNEL_LABEL)
-        subPeerConnection.observer?.onDataChannel(subDataChannel)
+        val subDataChannel = openIncomingDataChannel()
 
         val scope = CoroutineScope(currentCoroutineContext())
         val collectedData = mutableListOf<String>()
@@ -110,9 +106,7 @@ class RoomIncomingDataStreamMockE2ETest : MockE2ETest() {
     @Test
     fun textStreamThroughReadNext() = runTest {
         connect()
-        val subPeerConnection = component.rtcEngine().getSubscriberPeerConnection() as MockPeerConnection
-        val subDataChannel = MockDataChannel(RTCEngine.RELIABLE_DATA_CHANNEL_LABEL)
-        subPeerConnection.observer?.onDataChannel(subDataChannel)
+        val subDataChannel = openIncomingDataChannel()
 
         val scope = CoroutineScope(currentCoroutineContext())
         val collectedData = mutableListOf<String>()
@@ -158,9 +152,7 @@ class RoomIncomingDataStreamMockE2ETest : MockE2ETest() {
     @Test
     fun textStreamThroughReadAll() = runTest {
         connect()
-        val subPeerConnection = component.rtcEngine().getSubscriberPeerConnection() as MockPeerConnection
-        val subDataChannel = MockDataChannel(RTCEngine.RELIABLE_DATA_CHANNEL_LABEL)
-        subPeerConnection.observer?.onDataChannel(subDataChannel)
+        val subDataChannel = openIncomingDataChannel()
 
         val scope = CoroutineScope(currentCoroutineContext())
         val collectedData = mutableListOf<String>()
@@ -200,9 +192,7 @@ class RoomIncomingDataStreamMockE2ETest : MockE2ETest() {
     @Test
     fun dataStreamTerminated() = runTest {
         connect()
-        val subPeerConnection = component.rtcEngine().getSubscriberPeerConnection() as MockPeerConnection
-        val subDataChannel = MockDataChannel(RTCEngine.RELIABLE_DATA_CHANNEL_LABEL)
-        subPeerConnection.observer?.onDataChannel(subDataChannel)
+        val subDataChannel = openIncomingDataChannel()
 
         val scope = CoroutineScope(currentCoroutineContext())
         var finished = false
@@ -239,9 +229,7 @@ class RoomIncomingDataStreamMockE2ETest : MockE2ETest() {
     @Test
     fun dataStreamLengthExceeded() = runTest {
         connect()
-        val subPeerConnection = component.rtcEngine().getSubscriberPeerConnection() as MockPeerConnection
-        val subDataChannel = MockDataChannel(RTCEngine.RELIABLE_DATA_CHANNEL_LABEL)
-        subPeerConnection.observer?.onDataChannel(subDataChannel)
+        val subDataChannel = openIncomingDataChannel()
 
         val scope = CoroutineScope(currentCoroutineContext())
         var finished = false
@@ -276,9 +264,7 @@ class RoomIncomingDataStreamMockE2ETest : MockE2ETest() {
     @Test
     fun dataStreamIncomplete() = runTest {
         connect()
-        val subPeerConnection = component.rtcEngine().getSubscriberPeerConnection() as MockPeerConnection
-        val subDataChannel = MockDataChannel(RTCEngine.RELIABLE_DATA_CHANNEL_LABEL)
-        subPeerConnection.observer?.onDataChannel(subDataChannel)
+        val subDataChannel = openIncomingDataChannel()
 
         val scope = CoroutineScope(currentCoroutineContext())
         var finished = false

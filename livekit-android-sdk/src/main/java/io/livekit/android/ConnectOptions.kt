@@ -64,13 +64,16 @@ data class ConnectOptions(
     val clientProtocol: ClientProtocolVersion = ClientProtocolVersion.DATA_STREAM_V2,
 
     /**
-     * Use a single peer connection instead of one subscriber and one publisher.
+     * Use a single peer connection instead of one subscriber and one publisher. Defaults to true.
+     *
+     * A server that does not support a single peer connection is joined with one subscriber
+     * and one publisher instead. To always use the two peer connections:
      *
      * ```
-     * room.connect(url, token, ConnectOptions(singlePeerConnection = true))
+     * room.connect(url, token, ConnectOptions(singlePeerConnection = false))
      * ```
      */
-    val singlePeerConnection: Boolean = false,
+    val singlePeerConnection: Boolean = true,
 ) {
     internal var reconnect: Boolean = false
     internal var participantSid: String? = null

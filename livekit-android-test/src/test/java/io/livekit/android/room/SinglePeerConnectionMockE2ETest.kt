@@ -57,8 +57,6 @@ import org.mockito.Mockito.mock
 import org.mockito.Mockito.verify
 import org.mockito.kotlin.whenever
 import org.robolectric.RobolectricTestRunner
-import java.util.Base64
-import java.util.zip.GZIPInputStream
 
 /**
  * Connecting with [ConnectOptions.singlePeerConnection] to a server that serves `/rtc/v1`:
@@ -72,52 +70,11 @@ class SinglePeerConnectionMockE2ETest : MockE2ETest() {
     private fun publisherPeerConnection() = getPublisherPeerConnection()
 
     /**
-     * @return the publisher offer bundled with the `/rtc/v1` join request.
-     */
-    private fun joinOffer(): LivekitRtc.SessionDescription {
-        val param = wsFactory.request.url.queryParameter(SignalUrlBuilder.QUERY_JOIN_REQUEST)
-        val wrapped = LivekitRtc.WrappedJoinRequest.parseFrom(Base64.getUrlDecoder().decode(param))
-        val joinRequestBytes = when (wrapped.compression) {
-            LivekitRtc.WrappedJoinRequest.Compression.GZIP ->
-                GZIPInputStream(wrapped.joinRequest.newInput()).use { it.readBytes() }
-
-            else -> wrapped.joinRequest.toByteArray()
-        }
-        return LivekitRtc.JoinRequest.parseFrom(joinRequestBytes).publisherOffer
-    }
-
-    /**
-     * @return the offers the client has sent over the signal connection, oldest first. The
-     * offer bundled with the join request is not one of them.
-     */
-    private fun sentOffers(): List<LivekitRtc.SessionDescription> {
-        return wsFactory.ws.sentRequests
-            .map { LivekitRtc.SignalRequest.newBuilder().mergeFrom(it.toPBByteString()).build() }
-            .filter { it.hasOffer() }
-            .map { it.offer }
-    }
-
-    /**
      * Answers the client's most recent offer sent over the signal connection, with
      * [midToTrackId] as the answer's mapping of receiving media sections to track IDs.
      */
     private fun TestScope.answerLastOffer(midToTrackId: Map<String, String> = emptyMap()) {
         answerOffer(sentOffers().last().id, midToTrackId)
-    }
-
-    private fun answerTo(offerId: Int, midToTrackId: Map<String, String> = emptyMap()): LivekitRtc.SignalResponse {
-        return with(LivekitRtc.SignalResponse.newBuilder()) {
-            setAnswer(
-                with(LivekitRtc.SessionDescription.newBuilder()) {
-                    type = "answer"
-                    sdp = "remote_answer"
-                    id = offerId
-                    putAllMidToTrackId(midToTrackId)
-                    build()
-                },
-            )
-            build()
-        }
     }
 
     private fun TestScope.answerOffer(offerId: Int, midToTrackId: Map<String, String> = emptyMap()) {
