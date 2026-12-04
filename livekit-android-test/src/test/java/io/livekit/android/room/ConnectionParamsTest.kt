@@ -26,6 +26,8 @@ import livekit.LivekitModels
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.ParameterizedRobolectricTestRunner
 
 /**
  * What this SDK tells the server, and through it every peer, about the data stream features it
@@ -35,17 +37,38 @@ import org.junit.Test
  * it is asserted on the actual connect URL rather than on the values feeding it.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
-class ConnectionParamsTest : MockE2ETest() {
+@RunWith(ParameterizedRobolectricTestRunner::class)
+class ConnectionParamsTest(singlePeerConnection: Boolean) : MockE2ETest(singlePeerConnection) {
+
+    /**
+     * @return the client protocol the connect request advertises. A single peer connection
+     * carries it in the join request, the legacy path as a query parameter.
+     */
+    private fun advertisedClientProtocol(): Int? {
+        if (singlePeerConnection) {
+            return joinRequest().clientInfo.clientProtocol
+        }
+        return wsFactory.request.url.queryParameter("client_protocol")?.toIntOrNull()
+    }
+
+    /**
+     * @return the names of the capabilities the connect request advertises.
+     */
+    private fun advertisedCapabilities(): List<String> {
+        if (singlePeerConnection) {
+            return joinRequest().clientInfo.capabilitiesList.map { it.name }
+        }
+        return wsFactory.request.url.queryParameter("capabilities")?.split(",").orEmpty()
+    }
 
     @Test
     fun advertisesDataStreamV2ClientProtocol() = runTest {
         connect()
 
-        val url = wsFactory.request.url.toString()
-
-        assertTrue(
-            "connect URL should advertise client_protocol=2, was: $url",
-            url.contains("client_protocol=${ClientProtocolVersion.DATA_STREAM_V2.value}"),
+        assertEquals(
+            "connect request should advertise client protocol 2, was: ${wsFactory.request.url}",
+            ClientProtocolVersion.DATA_STREAM_V2.value,
+            advertisedClientProtocol(),
         )
     }
 
@@ -53,17 +76,12 @@ class ConnectionParamsTest : MockE2ETest() {
     fun advertisesCompressionCapability() = runTest {
         connect()
 
-        val url = wsFactory.request.url.toString()
-        val capabilities = wsFactory.request.url.queryParameter("capabilities")
+        val capabilities = advertisedCapabilities()
 
-        assertTrue(
-            "connect URL should carry a capabilities param, was: $url",
-            capabilities != null,
-        )
         // The server parses these as protobuf enum names, so the exact spelling is wire contract.
         assertTrue(
-            "capabilities should advertise deflate-raw support, was: $capabilities",
-            capabilities!!.split(",").contains("CAP_COMPRESSION_DEFLATE_RAW"),
+            "connect request should advertise deflate-raw support, was: $capabilities",
+            capabilities.contains("CAP_COMPRESSION_DEFLATE_RAW"),
         )
     }
 
@@ -89,7 +107,7 @@ class ConnectionParamsTest : MockE2ETest() {
                 url = TestData.EXAMPLE_URL,
                 token = "token",
                 options = ConnectOptions(
-                    singlePeerConnection = false,
+                    singlePeerConnection = singlePeerConnection,
                     clientProtocol = ClientProtocolVersion.DATA_STREAM_RPC,
                 ),
             )
@@ -97,11 +115,10 @@ class ConnectionParamsTest : MockE2ETest() {
         prepareSignal()
         job.join()
 
-        val url = wsFactory.request.url.toString()
-
-        assertTrue(
-            "explicit clientProtocol should be honored, was: $url",
-            url.contains("client_protocol=${ClientProtocolVersion.DATA_STREAM_RPC.value}"),
+        assertEquals(
+            "explicit clientProtocol should be honored, was: ${wsFactory.request.url}",
+            ClientProtocolVersion.DATA_STREAM_RPC.value,
+            advertisedClientProtocol(),
         )
     }
 }

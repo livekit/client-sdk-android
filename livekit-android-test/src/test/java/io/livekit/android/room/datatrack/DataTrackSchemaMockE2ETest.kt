@@ -19,8 +19,11 @@ package io.livekit.android.room.datatrack
 import io.livekit.android.test.MockE2ETest
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.ParameterizedRobolectricTestRunner
 
-class DataTrackSchemaMockE2ETest : MockE2ETest() {
+@RunWith(ParameterizedRobolectricTestRunner::class)
+class DataTrackSchemaMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePeerConnection) {
 
     @Test
     fun defineSchemaFailsWhenDisconnected() = runTest {

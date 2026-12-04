@@ -38,7 +38,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
+import org.robolectric.ParameterizedRobolectricTestRunner
 
 /**
  * For tests that only target one reconnection type.
@@ -46,22 +46,8 @@ import org.robolectric.RobolectricTestRunner
  * Tests that cover all connection types should be put in [RoomReconnectionTypesMockE2ETest].
  */
 @ExperimentalCoroutinesApi
-@RunWith(RobolectricTestRunner::class)
-class RoomReconnectionMockE2ETest : MockE2ETest() {
-
-    private fun reconnectWebsocket() {
-        wsFactory.listener.onOpen(wsFactory.ws, createOpenResponse(wsFactory.request))
-        val softReconnectParam = wsFactory.request.url
-            .queryParameter(SignalClient.CONNECT_QUERY_RECONNECT)
-            ?.toIntOrNull()
-            ?: 0
-
-        if (softReconnectParam == 0) {
-            simulateMessageFromServer(TestData.JOIN)
-        } else {
-            simulateMessageFromServer(TestData.RECONNECT)
-        }
-    }
+@RunWith(ParameterizedRobolectricTestRunner::class)
+class RoomReconnectionMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePeerConnection) {
 
     @Test
     fun softReconnectSendsSyncState() = runTest {
@@ -166,11 +152,22 @@ class RoomReconnectionMockE2ETest : MockE2ETest() {
             .last { it.hasSyncState() }
             .syncState
 
-        val subscriberAnswer = getSubscriberPeerConnection().localDescription!!
+        // The receiving peer connection's descriptions. A subscriber answers the server's offer,
+        // while a single peer connection holds the server's answer to its own offer.
+        val expectedAnswer: String
+        val expectedOffer: String
+        if (singlePeerConnection) {
+            val peerConnection = getPublisherPeerConnection()
+            expectedAnswer = peerConnection.remoteDescription!!.description
+            expectedOffer = peerConnection.localDescription!!.description
+        } else {
+            expectedAnswer = getSubscriberPeerConnection().localDescription!!.description
+            expectedOffer = TestData.OFFER.offer.sdp
+        }
         assertEquals("answer", syncState.answer.type)
-        assertEquals(subscriberAnswer.description, syncState.answer.sdp)
+        assertEquals(expectedAnswer, syncState.answer.sdp)
         assertEquals("offer", syncState.offer.type)
-        assertEquals(TestData.OFFER.offer.sdp, syncState.offer.sdp)
+        assertEquals(expectedOffer, syncState.offer.sdp)
     }
 
     @Test

@@ -31,9 +31,12 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.ParameterizedRobolectricTestRunner
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class RoomOutgoingDataStreamMockE2ETest : MockE2ETest() {
+@RunWith(ParameterizedRobolectricTestRunner::class)
+class RoomOutgoingDataStreamMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePeerConnection) {
 
     private lateinit var pubDataChannel: MockDataChannel
 

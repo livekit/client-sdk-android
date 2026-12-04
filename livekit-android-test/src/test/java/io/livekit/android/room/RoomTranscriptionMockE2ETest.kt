@@ -1,5 +1,5 @@
 /*
- * Copyright 2023-2024 LiveKit, Inc.
+ * Copyright 2023-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -24,8 +24,6 @@ import io.livekit.android.room.track.Track
 import io.livekit.android.test.MockE2ETest
 import io.livekit.android.test.assert.assertIsClass
 import io.livekit.android.test.events.EventCollector
-import io.livekit.android.test.mock.MockDataChannel
-import io.livekit.android.test.mock.MockPeerConnection
 import io.livekit.android.test.mock.TestData
 import io.livekit.android.test.mock.room.track.createMockLocalAudioTrack
 import io.livekit.android.test.util.toDataChannelBuffer
@@ -35,9 +33,12 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.ParameterizedRobolectricTestRunner
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class RoomTranscriptionMockE2ETest : MockE2ETest() {
+@RunWith(ParameterizedRobolectricTestRunner::class)
+class RoomTranscriptionMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePeerConnection) {
     @Test
     fun transcriptionReceived() = runTest {
         connect()
@@ -47,9 +48,7 @@ class RoomTranscriptionMockE2ETest : MockE2ETest() {
                 source = Track.Source.MICROPHONE,
             ),
         )
-        val subPeerConnection = component.rtcEngine().getSubscriberPeerConnection() as MockPeerConnection
-        val subDataChannel = MockDataChannel(RTCEngine.RELIABLE_DATA_CHANNEL_LABEL)
-        subPeerConnection.observer?.onDataChannel(subDataChannel)
+        val subDataChannel = openIncomingDataChannel()
 
         val roomCollector = EventCollector(room.events, coroutineRule.scope)
         val participantCollector = EventCollector(room.localParticipant.events, coroutineRule.scope)
@@ -101,9 +100,7 @@ class RoomTranscriptionMockE2ETest : MockE2ETest() {
                 source = Track.Source.MICROPHONE,
             ),
         )
-        val subPeerConnection = component.rtcEngine().getSubscriberPeerConnection() as MockPeerConnection
-        val subDataChannel = MockDataChannel(RTCEngine.RELIABLE_DATA_CHANNEL_LABEL)
-        subPeerConnection.observer?.onDataChannel(subDataChannel)
+        val subDataChannel = openIncomingDataChannel()
 
         val roomCollector = EventCollector(room.events, coroutineRule.scope)
 

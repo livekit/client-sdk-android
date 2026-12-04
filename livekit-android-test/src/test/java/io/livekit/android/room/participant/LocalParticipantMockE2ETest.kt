@@ -80,13 +80,13 @@ import org.junit.runner.RunWith
 import org.mockito.Mockito
 import org.mockito.Mockito.mock
 import org.mockito.kotlin.argThat
-import org.robolectric.RobolectricTestRunner
+import org.robolectric.ParameterizedRobolectricTestRunner
 import org.robolectric.Shadows
 import kotlin.time.Duration.Companion.seconds
 
 @ExperimentalCoroutinesApi
-@RunWith(RobolectricTestRunner::class)
-class LocalParticipantMockE2ETest : MockE2ETest() {
+@RunWith(ParameterizedRobolectricTestRunner::class)
+class LocalParticipantMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePeerConnection) {
 
     @Test
     fun disconnectCleansLocalParticipant() = runTest {
@@ -228,7 +228,7 @@ class LocalParticipantMockE2ETest : MockE2ETest() {
             room.connect(
                 url = TestData.EXAMPLE_URL,
                 token = "",
-                options = ConnectOptions(singlePeerConnection = false, audio = true),
+                options = ConnectOptions(singlePeerConnection = singlePeerConnection, audio = true),
             )
         }
         prepareSignal(TestData.JOIN)
