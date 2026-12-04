@@ -98,9 +98,9 @@ class ProtoConverterTest(
             ProtoConverterTestCase(
                 LivekitAgentDispatch.RoomAgentDispatch::class.java,
                 RoomAgentDispatch::class.java,
-                // `attributes` arrived with a protocol bump and is not surfaced yet; adding it
+                // `attributes` and `threadId` arrived with protocol bumps and are not surfaced yet; adding them
                 // would be an unrelated public API change.
-                whitelist = listOf("restartPolicy", "deployment", "attributes"),
+                whitelist = listOf("restartPolicy", "deployment", "attributes", "threadId"),
             ),
         )
 

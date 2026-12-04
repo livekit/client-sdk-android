@@ -533,12 +533,14 @@ constructor(
         sendRequest(request)
     }
 
+    @Suppress("LongParameterList")
     fun sendUpdateTrackSettings(
         sid: String,
         disabled: Boolean,
         videoDimensions: Track.Dimensions?,
         videoQuality: LivekitModels.VideoQuality?,
         fps: Int?,
+        fecProtection: LivekitRtc.FECProtection? = null,
     ) {
         val trackSettings = LivekitRtc.UpdateTrackSettings.newBuilder()
             .addTrackSids(sid)
@@ -556,6 +558,10 @@ constructor(
 
                 if (fps != null) {
                     setFps(fps)
+                }
+
+                if (fecProtection != null) {
+                    fec = fecProtection
                 }
             }
 
@@ -1011,6 +1017,10 @@ constructor(
 
             LivekitRtc.SignalResponse.MessageCase.DATA_TRACK_SUBSCRIBER_HANDLES -> {
                 listener?.onDataTrackSubscriberHandles(encoded)
+            }
+
+            LivekitRtc.SignalResponse.MessageCase.DATA_TRACK_DEMAND_UPDATE -> {
+                // TODO
             }
 
             LivekitRtc.SignalResponse.MessageCase.STORE_DATA_BLOB_RESPONSE -> {
