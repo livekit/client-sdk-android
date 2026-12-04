@@ -54,6 +54,13 @@ class MockPeerConnection(
     private val transceivers = mutableListOf<RtpTransceiver>()
 
     /**
+     * Whether [getTransceivers] disposes every transceiver handed out so far and returns new
+     * ones in their place, as libwebrtc does. Off by default so that tests can inspect the
+     * transceivers without invalidating the ones the SDK holds.
+     */
+    var disposesTransceiversOnGet = false
+
+    /**
      * When set, [setLocalDescription] fails with this error.
      */
     var localDescriptionError: String? = null
@@ -178,6 +185,11 @@ class MockPeerConnection(
     }
 
     override fun getTransceivers(): List<RtpTransceiver> {
+        if (disposesTransceiversOnGet) {
+            val refreshed = transceivers.map { MockRtpTransceiver.refresh(it) }
+            transceivers.clear()
+            transceivers.addAll(refreshed)
+        }
         return transceivers
     }
 

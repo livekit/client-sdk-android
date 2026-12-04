@@ -21,7 +21,6 @@ import io.livekit.android.room.util.waitUntilConnected
 import io.livekit.android.util.Either
 import io.livekit.android.util.LKLog
 import io.livekit.android.webrtc.toProtoSessionDescription
-import kotlinx.coroutines.runBlocking
 import livekit.LivekitRtc
 import livekit.org.webrtc.IceCandidate
 import livekit.org.webrtc.MediaConstraints
@@ -45,6 +44,9 @@ internal class SinglePeerConnectionTransport(
     private val publisherState: PeerConnectionStateObservable,
 ) : Transport {
     private val midToTrackId: MutableMap<String, String> = ConcurrentHashMap<String, String>()
+
+    // Receiver ID to the mid of the media section it receives on.
+    private val receiverMids: MutableMap<String, String> = ConcurrentHashMap<String, String>()
     override val subscriber: PeerConnectionTransport
         get() = publisher
     override val publisherConnectsOnDemand: Boolean
@@ -87,13 +89,12 @@ internal class SinglePeerConnectionTransport(
         return publisher.setRemoteDescription(answer, offerId)
     }
 
+    override fun setReceiverMid(receiverId: String, mid: String) {
+        receiverMids[receiverId] = mid
+    }
+
     override fun trackIdForReceiver(receiver: RtpReceiver): String? {
-        val receiverId = receiver.id()
-        val mid = runBlocking {
-            publisher.withPeerConnection {
-                transceivers.firstOrNull { it.receiver.id() == receiverId }?.mid
-            }
-        } ?: return null
+        val mid = receiverMids[receiver.id()] ?: return null
         return midToTrackId[mid]
     }
 
