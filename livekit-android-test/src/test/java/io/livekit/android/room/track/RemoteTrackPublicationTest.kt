@@ -1,5 +1,5 @@
 /*
- * Copyright 2023-2025 LiveKit, Inc.
+ * Copyright 2023-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -33,11 +33,11 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
+import org.robolectric.ParameterizedRobolectricTestRunner
 
 @ExperimentalCoroutinesApi
-@RunWith(RobolectricTestRunner::class)
-class RemoteTrackPublicationTest : MockE2ETest() {
+@RunWith(ParameterizedRobolectricTestRunner::class)
+class RemoteTrackPublicationTest(singlePeerConnection: Boolean) : MockE2ETest(singlePeerConnection) {
 
     @Test
     fun trackSetting() = runTest {

@@ -1,5 +1,5 @@
 /*
- * Copyright 2023-2024 LiveKit, Inc.
+ * Copyright 2023-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -21,7 +21,6 @@ import io.livekit.android.test.MockE2ETest
 import io.livekit.android.test.assert.assertIsClassList
 import io.livekit.android.test.events.EventCollector
 import io.livekit.android.test.events.FlowCollector
-import io.livekit.android.test.mock.TestData
 import io.livekit.android.util.flow
 import junit.framework.Assert.assertEquals
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -34,30 +33,19 @@ import org.robolectric.ParameterizedRobolectricTestRunner
 @RunWith(ParameterizedRobolectricTestRunner::class)
 class RoomReconnectionTypesMockE2ETest(
     private val reconnectType: ReconnectType,
-) : MockE2ETest() {
+    singlePeerConnection: Boolean,
+) : MockE2ETest(singlePeerConnection) {
 
     companion object {
         // parameters are provided as arrays, allowing more than one parameter
         @JvmStatic
-        @ParameterizedRobolectricTestRunner.Parameters(name = "Input: {0}")
+        @ParameterizedRobolectricTestRunner.Parameters(name = "Input: {0}, singlePeerConnection={1}")
         fun params() = listOf(
-            ReconnectType.FORCE_SOFT_RECONNECT,
-            ReconnectType.FORCE_FULL_RECONNECT,
+            arrayOf(ReconnectType.FORCE_SOFT_RECONNECT, false),
+            arrayOf(ReconnectType.FORCE_SOFT_RECONNECT, true),
+            arrayOf(ReconnectType.FORCE_FULL_RECONNECT, false),
+            arrayOf(ReconnectType.FORCE_FULL_RECONNECT, true),
         )
-    }
-
-    private fun reconnectWebsocket() {
-        wsFactory.listener.onOpen(wsFactory.ws, createOpenResponse(wsFactory.request))
-        val softReconnectParam = wsFactory.request.url
-            .queryParameter(SignalClient.CONNECT_QUERY_RECONNECT)
-            ?.toIntOrNull()
-            ?: 0
-
-        if (softReconnectParam == 0) {
-            simulateMessageFromServer(TestData.JOIN)
-        } else {
-            simulateMessageFromServer(TestData.RECONNECT)
-        }
     }
 
     @Before
