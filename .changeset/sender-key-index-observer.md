@@ -2,4 +2,12 @@
 "client-sdk-android": minor
 ---
 
-E2EE: already-published tracks now follow key-index changes. Previously a sender's frame cryptor was stamped once when the track was published, so after `setSharedKey(key, n)` (or `setKey(key, localIdentity, n)`) existing tracks kept encrypting with the old slot and receivers hit `MISSING_KEY`. In shared-key mode, tracks published and data packets sent after a rotation also used slot 0; they now use the installed index, so an app that preloads several shared keys sends with the last one installed. Add `BaseKeyProvider.setSharedKeyIndex(index)` and `setKeyIndex(participantId, index)` to switch to an already-installed key without installing it again. `E2EEManager.ratchetKey()` now ratchets the slot senders encrypt with instead of slot 0. Setting, ratcheting or exporting a key without a key index (or with `null`) now uses the current slot, the one last set, instead of slot 0; apps that only use slot 0 are unaffected. Custom `KeyProvider`s now receive `null` instead of 0 when the caller omits the index. Recorded key indexes now match the slot the native key ring actually writes: an index past the ring wraps (`index % keyRingSize`) and a negative index replaces the key in the current slot without moving it, so senders are never stamped with a slot that doesn't exist. `ratchetSharedKey` and `exportSharedKey` wrap the same way; ratcheting past the ring used to overwrite the key in the wrapped slot. Per-participant key indexes are otherwise unchanged. A `keyRingSize` of 0 or less no longer drops all incoming media. Custom `KeyProvider`s can implement the new `KeyIndexObservable` interface to get the same live re-stamping.
+Fix E2EE key rotation for tracks that are already published. They now switch to the new key after `setSharedKey(key, index)` or `setKey(key, localIdentity, index)`, instead of staying on the old one.
+
+- Add `BaseKeyProvider.setSharedKeyIndex` and `BaseKeyProvider.setKeyIndex` to switch to a key that is already installed.
+- Add `KeyIndexObservable`, which a custom `KeyProvider` can implement so that published tracks follow its key changes.
+
+Behavior changes (apps that only use key index 0 with `BaseKeyProvider` are unaffected):
+
+- In shared key mode, sending now uses the last index passed to `setSharedKey`, where it previously always used index 0. If you preload several keys, install the active one last or select it with `setSharedKeyIndex`.
+- Setting, ratcheting or exporting a key without a key index now uses the current index instead of 0. Custom `KeyProvider`s receive `null` instead of 0 in this case.
