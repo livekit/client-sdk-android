@@ -298,12 +298,29 @@ class FrameCryptorKeyIndexTest : BaseTest() {
             val (manager, room, localParticipant) = createManager(provider)
             addLocalSender(manager, room, localParticipant)
 
-            // Native installs index 20 into slot 20 % 16 = 4 and looks a sender's
-            // stamp up without a bounds check, so the stamp must be 4, never 20.
+            // Index 20 is installed into slot 20 % 16 = 4, and native doesn't wrap a
+            // sender's stamp when looking it up, so the stamp must be 4, never 20.
             provider.setSharedKey("rotated", 20)
             assertEquals(4, provider.getLatestKeyIndex(LOCAL))
             verify(senderCryptor).keyIndex = 4
             verify(senderCryptor, never()).keyIndex = 20
+        }
+    }
+
+    @Test
+    fun sharedRatchetAndExportPastTheRingWrapToTheInstalledSlot() {
+        mockedFactory().use {
+            val provider = createProvider()
+            provider.setSharedKey("rotated", 20)
+
+            // Native finds no key at 20, then writes the empty result over every
+            // participant's slot 4, destroying the key senders are using.
+            provider.ratchetSharedKey(20)
+            verify(rtcKeyProvider).ratchetSharedKey(4)
+            verify(rtcKeyProvider, never()).ratchetSharedKey(20)
+
+            provider.exportSharedKey(20)
+            verify(rtcKeyProvider).exportSharedKey(4)
         }
     }
 

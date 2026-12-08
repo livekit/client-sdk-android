@@ -160,7 +160,8 @@ class BaseKeyProvider(
 
     /**
      * Ratchets the shared key at [keyIndex], or at the current shared slot when
-     * [keyIndex] is `null` or negative.
+     * [keyIndex] is `null` or negative. An index past the key ring wraps as in
+     * [setSharedKey].
      */
     override fun ratchetSharedKey(keyIndex: Int?): ByteArray {
         return rtcKeyProvider.ratchetSharedKey(sharedSlot(keyIndex))
@@ -170,11 +171,15 @@ class BaseKeyProvider(
     // the index it was given, and each handler resolves -1 to its own current slot, which
     // differs per participant once a receiver has auto-ratcheted. So shared operations
     // never pass a negative index to native: it resolves to the recorded shared slot.
-    private fun sharedSlot(index: Int?): Int = if (index != null && index >= 0) index else sharedKeyIndex
+    // An index past the ring is wrapped here because native wraps only installs: a ratchet
+    // finds no key there, then overwrites each participant's wrapped slot with an empty one.
+    private fun sharedSlot(index: Int?): Int =
+        if (index != null && index >= 0) index % effectiveKeyRingSize else sharedKeyIndex
 
     /**
      * Exports the shared key at [keyIndex], or at the current shared slot when
-     * [keyIndex] is `null` or negative.
+     * [keyIndex] is `null` or negative. An index past the key ring wraps as in
+     * [setSharedKey].
      */
     override fun exportSharedKey(keyIndex: Int?): ByteArray {
         return rtcKeyProvider.exportSharedKey(sharedSlot(keyIndex))
