@@ -351,10 +351,14 @@ constructor(
      * // Later, after distributing the next key out-of-band. Installing it
      * // switches local encryption to index 1, including tracks already published:
      * keyProvider.setSharedKey("next-secret", keyIndex = 1)
+     *
+     * // Switch back to a key that is already installed:
+     * keyProvider.setSharedKeyIndex(0)
      * ```
-     * In per-participant mode, `keyProvider.setKey(key, localIdentity, index)`
-     * does the same for the local participant's own tracks; keys installed for
-     * remote participants never change what the local participant sends with.
+     * In per-participant mode, `keyProvider.setKey(key, localIdentity, index)` and
+     * `keyProvider.setKeyIndex(localIdentity, index)` do the same for the local
+     * participant's own tracks; keys installed for remote participants never change
+     * what the local participant sends with.
      *
      * Custom providers can implement [io.livekit.android.e2ee.KeyIndexObservable]
      * to opt into the same live re-stamping.

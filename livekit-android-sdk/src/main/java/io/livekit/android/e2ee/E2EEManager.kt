@@ -253,7 +253,7 @@ constructor(
      * Ratchet key for local participant
      */
     fun ratchetKey() {
-        // Ratchet the slot local senders encrypt with, not the interface default (0).
+        // Pass the slot local senders encrypt with: a custom provider may treat null as slot 0.
         val localIdentity = room?.localParticipant?.identity?.value ?: ""
         val newKey = keyProvider.ratchetSharedKey(keyProvider.getLatestKeyIndex(localIdentity))
         LKLog.d { "ratchetSharedKey: newKey: $newKey" }

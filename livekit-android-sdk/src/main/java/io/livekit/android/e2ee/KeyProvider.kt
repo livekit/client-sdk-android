@@ -40,13 +40,19 @@ enum class KeyProviderKeySize(val bits: Int) {
     BITS_256(256),
 }
 
+/**
+ * Holds the keys used for end-to-end encryption.
+ *
+ * Wherever a `keyIndex` is omitted or `null`, the call acts on the current slot: the one
+ * [getLatestKeyIndex] returns, which is 0 until a key is set at another index.
+ */
 interface KeyProvider {
-    fun setSharedKey(key: String, keyIndex: Int? = 0): Boolean
-    fun ratchetSharedKey(keyIndex: Int? = 0): ByteArray
-    fun exportSharedKey(keyIndex: Int? = 0): ByteArray
-    fun setKey(key: String, participantId: String?, keyIndex: Int? = 0)
-    fun ratchetKey(participantId: String, keyIndex: Int? = 0): ByteArray
-    fun exportKey(participantId: String, keyIndex: Int? = 0): ByteArray
+    fun setSharedKey(key: String, keyIndex: Int? = null): Boolean
+    fun ratchetSharedKey(keyIndex: Int? = null): ByteArray
+    fun exportSharedKey(keyIndex: Int? = null): ByteArray
+    fun setKey(key: String, participantId: String?, keyIndex: Int? = null)
+    fun ratchetKey(participantId: String, keyIndex: Int? = null): ByteArray
+    fun exportKey(participantId: String, keyIndex: Int? = null): ByteArray
     fun setSifTrailer(trailer: ByteArray)
     fun getLatestKeyIndex(participantId: String): Int
 
@@ -123,18 +129,33 @@ class BaseKeyProvider(
      * the local participant encrypts with; already-published tracks follow.
      *
      * Like the native key provider, an index past the key ring wraps to
-     * `keyIndex % keyRingSize`. A negative [keyIndex] replaces the key in the
-     * current shared slot without moving it.
+     * `keyIndex % keyRingSize`. A `null` or negative [keyIndex] replaces the key in
+     * the current shared slot without moving it.
      */
     override fun setSharedKey(key: String, keyIndex: Int?): Boolean {
-        val index = keyIndex ?: 0
-        val installed = rtcKeyProvider.setSharedKey(sharedSlot(index), key.toByteArray())
-        if (installed && index >= 0) {
-            val slot = index % effectiveKeyRingSize
-            sharedKeyIndex = slot
-            notifyKeyIndexObservers(null, slot)
+        val installed = rtcKeyProvider.setSharedKey(sharedSlot(keyIndex), key.toByteArray())
+        if (installed && keyIndex != null) {
+            setSharedKeyIndex(keyIndex)
         }
         return installed
+    }
+
+    /**
+     * Switches the local participant to encrypting with the shared key already
+     * installed at [keyIndex], without installing a key; already-published tracks
+     * follow. Until a key is installed there, outgoing media is dropped with
+     * [E2EEState.MISSING_KEY].
+     *
+     * An index past the key ring wraps to `keyIndex % keyRingSize`, and a negative
+     * one is ignored. Has no effect in per-participant mode; use [setKeyIndex].
+     */
+    fun setSharedKeyIndex(keyIndex: Int) {
+        if (keyIndex < 0) {
+            return
+        }
+        val slot = keyIndex % effectiveKeyRingSize
+        sharedKeyIndex = slot
+        notifyKeyIndexObservers(null, slot)
     }
 
     /**
@@ -142,24 +163,29 @@ class BaseKeyProvider(
      * [keyIndex] is `null` or negative.
      */
     override fun ratchetSharedKey(keyIndex: Int?): ByteArray {
-        return rtcKeyProvider.ratchetSharedKey(sharedSlot(keyIndex ?: -1))
+        return rtcKeyProvider.ratchetSharedKey(sharedSlot(keyIndex))
     }
 
     // Native fans shared installs and ratchets out to every participant's key handler with
     // the index it was given, and each handler resolves -1 to its own current slot, which
     // differs per participant once a receiver has auto-ratcheted. So shared operations
     // never pass a negative index to native: it resolves to the recorded shared slot.
-    private fun sharedSlot(index: Int): Int = if (index >= 0) index else sharedKeyIndex
+    private fun sharedSlot(index: Int?): Int = if (index != null && index >= 0) index else sharedKeyIndex
 
+    /**
+     * Exports the shared key at [keyIndex], or at the current shared slot when
+     * [keyIndex] is `null` or negative.
+     */
     override fun exportSharedKey(keyIndex: Int?): ByteArray {
-        return rtcKeyProvider.exportSharedKey(keyIndex ?: 0)
+        return rtcKeyProvider.exportSharedKey(sharedSlot(keyIndex))
     }
 
     /**
      * Set a key for a participant
      * @param key
      * @param participantId
-     * @param keyIndex
+     * @param keyIndex the index to install the key at, which becomes the participant's current
+     * slot. `null` replaces the key in their current slot.
      */
     override fun setKey(key: String, participantId: String?, keyIndex: Int?) {
         if (enableSharedKey) {
@@ -171,31 +197,49 @@ class BaseKeyProvider(
             return
         }
 
-        val index = keyIndex ?: 0
-        rtcKeyProvider.setKey(participantId, index, key.toByteArray())
+        rtcKeyProvider.setKey(participantId, keyIndex ?: getLatestKeyIndex(participantId), key.toByteArray())
 
-        // Record only what senders are stamped with: a non-negative index wraps by the
-        // ring size like native. A negative one installs into native's current slot
-        // and doesn't move the stamped index, so there is nothing to record or re-stamp.
-        if (index >= 0) {
-            val slot = index % effectiveKeyRingSize
-            latestSetIndex[participantId] = slot
-            notifyKeyIndexObservers(participantId, slot)
+        // A negative index installs into native's current slot and doesn't move the
+        // stamped index; setKeyIndex ignores it.
+        if (keyIndex != null) {
+            setKeyIndex(participantId, keyIndex)
         }
     }
 
     /**
-     * Ratchets [participantId]'s key at [keyIndex], or at native's current slot
-     * for that participant when [keyIndex] is `null`. Unlike the shared key, this
-     * reaches only that participant's handler, whose current slot follows the
-     * slot their sender encrypts with.
+     * Switches [participantId] to the key already installed for them at [keyIndex],
+     * without installing a key. Pass the local participant's identity to change what
+     * they encrypt with; already-published tracks follow. Until a key is installed
+     * there, outgoing media is dropped with [E2EEState.MISSING_KEY]. A remote
+     * participant's identity doesn't affect decryption, which reads the index from
+     * each frame.
+     *
+     * An index past the key ring wraps to `keyIndex % keyRingSize`, and a negative
+     * one is ignored. Has no effect in shared key mode; use [setSharedKeyIndex].
      */
-    override fun ratchetKey(participantId: String, keyIndex: Int?): ByteArray {
-        return rtcKeyProvider.ratchetKey(participantId, keyIndex ?: NATIVE_CURRENT_SLOT)
+    fun setKeyIndex(participantId: String, keyIndex: Int) {
+        if (keyIndex < 0) {
+            return
+        }
+        val slot = keyIndex % effectiveKeyRingSize
+        latestSetIndex[participantId] = slot
+        notifyKeyIndexObservers(participantId, slot)
     }
 
+    /**
+     * Ratchets [participantId]'s key at [keyIndex], or at their current slot when
+     * [keyIndex] is `null`.
+     */
+    override fun ratchetKey(participantId: String, keyIndex: Int?): ByteArray {
+        return rtcKeyProvider.ratchetKey(participantId, keyIndex ?: getLatestKeyIndex(participantId))
+    }
+
+    /**
+     * Exports [participantId]'s key at [keyIndex], or at their current slot when
+     * [keyIndex] is `null`.
+     */
     override fun exportKey(participantId: String, keyIndex: Int?): ByteArray {
-        return rtcKeyProvider.exportKey(participantId, keyIndex ?: 0)
+        return rtcKeyProvider.exportKey(participantId, keyIndex ?: getLatestKeyIndex(participantId))
     }
 
     override fun setSifTrailer(trailer: ByteArray) {
@@ -203,8 +247,8 @@ class BaseKeyProvider(
     }
 
     /**
-     * The key index [participantId] last installed with [setKey], or in shared
-     * key mode the index last installed with [setSharedKey].
+     * The key index last set for [participantId] with [setKey] or [setKeyIndex], or
+     * in shared key mode the one last set with [setSharedKey] or [setSharedKeyIndex].
      */
     override fun getLatestKeyIndex(participantId: String): Int {
         return if (enableSharedKey) sharedKeyIndex else latestSetIndex[participantId] ?: 0
@@ -220,12 +264,5 @@ class BaseKeyProvider(
 
     private fun notifyKeyIndexObservers(participantId: String?, keyIndex: Int) {
         keyIndexObservers.values.forEach { it(participantId, keyIndex) }
-    }
-
-    private companion object {
-        // Native ratchets a participant handler's own current slot for -1. Per-participant
-        // implicit ratchets defer to that pointer: it follows the slot a remote sender
-        // encrypts with, which this provider doesn't track.
-        const val NATIVE_CURRENT_SLOT = -1
     }
 }

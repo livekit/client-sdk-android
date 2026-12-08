@@ -87,6 +87,8 @@ class FrameCryptorKeyIndexTest : BaseTest() {
         whenever(rtcKeyProvider.setSharedKey(any(), any())).thenReturn(true)
         whenever(rtcKeyProvider.ratchetSharedKey(any())).thenReturn(ByteArray(0))
         whenever(rtcKeyProvider.ratchetKey(any(), any())).thenReturn(ByteArray(0))
+        whenever(rtcKeyProvider.exportSharedKey(any())).thenReturn(ByteArray(0))
+        whenever(rtcKeyProvider.exportKey(any(), any())).thenReturn(ByteArray(0))
         return BaseKeyProvider(enableSharedKey = sharedKey)
     }
 
@@ -340,18 +342,16 @@ class FrameCryptorKeyIndexTest : BaseTest() {
     }
 
     @Test
-    fun perParticipantImplicitOperationsDeferToNativeCurrentSlot() {
+    fun perParticipantNegativeIndexesDeferToNativeCurrentSlot() {
         mockedFactory().use {
-            // Per-participant operations reach only that participant's handler, whose
-            // current pointer follows the slot their sender encrypts with (moved by an
-            // explicit or auto ratchet). Negative installs and null-index ratchets go to
-            // native unresolved so both land in that slot.
+            // Per-participant operations reach only that participant's handler, so a
+            // negative index goes to native unresolved and lands in its current slot.
             val provider = createProvider(sharedKey = false)
             provider.setKey("k2", REMOTE, 2)
             provider.ratchetKey(REMOTE, 5)
             provider.setKey("replacement", REMOTE, -1)
             verify(rtcKeyProvider).setKey(eq(REMOTE), eq(-1), eq("replacement".toByteArray()))
-            provider.ratchetKey(REMOTE, null)
+            provider.ratchetKey(REMOTE, -1)
             verify(rtcKeyProvider).ratchetKey(REMOTE, -1)
             assertEquals(2, provider.getLatestKeyIndex(REMOTE))
         }
@@ -478,6 +478,60 @@ class FrameCryptorKeyIndexTest : BaseTest() {
     }
 
     @Test
+    fun setSharedKeyIndexSwitchesSendersWithoutInstallingAKey() {
+        mockedFactory().use {
+            val provider = createProvider()
+            provider.setSharedKey("k0", 0)
+            provider.setSharedKey("k1", 1)
+            val (manager, room, localParticipant) = createManager(provider)
+            addLocalSender(manager, room, localParticipant, sid = "first")
+            verify(senderCryptor).keyIndex = 1
+
+            provider.setSharedKeyIndex(0)
+            verify(senderCryptor).keyIndex = 0
+            verify(rtcKeyProvider, times(2)).setSharedKey(any(), any())
+
+            // Tracks published and data packets sent afterwards use it too.
+            addLocalSender(manager, room, localParticipant, sid = "second")
+            verify(secondSenderCryptor).keyIndex = 0
+            manager.encrypt(byteArrayOf(1, 2, 3))
+            assertEquals(0, dataPacketCryptorManager.lastEncryptKeyIndex)
+
+            // Wraps like an install; a negative index is ignored.
+            provider.setSharedKeyIndex(17)
+            assertEquals(1, provider.getLatestKeyIndex(LOCAL))
+            provider.setSharedKeyIndex(-1)
+            assertEquals(1, provider.getLatestKeyIndex(LOCAL))
+        }
+    }
+
+    @Test
+    fun setKeyIndexSwitchesOnlyThatParticipantWithoutInstallingAKey() {
+        mockedFactory().use {
+            val provider = createProvider(sharedKey = false)
+            provider.setKey("k2", LOCAL, 2)
+            provider.setKey("k3", LOCAL, 3)
+            val (manager, room, localParticipant) = createManager(provider)
+            addLocalSender(manager, room, localParticipant)
+            verify(senderCryptor).keyIndex = 3
+
+            provider.setKeyIndex(REMOTE, 5)
+            verify(senderCryptor, never()).keyIndex = 5
+            assertEquals(3, provider.getLatestKeyIndex(LOCAL))
+
+            provider.setKeyIndex(LOCAL, 2)
+            verify(senderCryptor).keyIndex = 2
+            verify(rtcKeyProvider, times(2)).setKey(any(), any(), any())
+
+            // Wraps like an install; a negative index is ignored.
+            provider.setKeyIndex(LOCAL, 19)
+            assertEquals(3, provider.getLatestKeyIndex(LOCAL))
+            provider.setKeyIndex(LOCAL, -1)
+            assertEquals(3, provider.getLatestKeyIndex(LOCAL))
+        }
+    }
+
+    @Test
     fun receiversAreNotRestamped() {
         mockedFactory().use {
             val provider = createProvider()
@@ -521,17 +575,66 @@ class FrameCryptorKeyIndexTest : BaseTest() {
         }
     }
 
+    // --- An omitted index means the current slot ---
+
     @Test
-    fun ratchetWithExplicitOrDefaultIndexIsUnchanged() {
+    fun omittedSharedKeyIndexUsesTheCurrentSlot() {
         mockedFactory().use {
             val provider = createProvider()
-            provider.setSharedKey("rotated", 3)
+            provider.setSharedKey("first")
+            verify(rtcKeyProvider).setSharedKey(eq(0), eq("first".toByteArray()))
 
-            // The interface default (0) and explicit indexes keep their meaning.
+            // Follows a switch, not just the last install.
+            provider.setSharedKey("k3", 3)
+            provider.setSharedKey("k4", 4)
+            provider.setSharedKeyIndex(3)
+
+            provider.setSharedKey("replacement")
+            verify(rtcKeyProvider).setSharedKey(eq(3), eq("replacement".toByteArray()))
             provider.ratchetSharedKey()
+            provider.ratchetSharedKey(null)
+            verify(rtcKeyProvider, times(2)).ratchetSharedKey(3)
+            provider.exportSharedKey()
+            provider.exportSharedKey(null)
+            verify(rtcKeyProvider, times(2)).exportSharedKey(3)
+            assertEquals(3, provider.getLatestKeyIndex(LOCAL))
+
+            // Explicit indexes, including 0, keep their meaning.
+            provider.ratchetSharedKey(0)
             verify(rtcKeyProvider).ratchetSharedKey(0)
-            provider.ratchetSharedKey(5)
-            verify(rtcKeyProvider).ratchetSharedKey(5)
+            provider.exportSharedKey(0)
+            verify(rtcKeyProvider).exportSharedKey(0)
+        }
+    }
+
+    @Test
+    fun omittedPerParticipantKeyIndexUsesThatParticipantsCurrentSlot() {
+        mockedFactory().use {
+            val provider = createProvider(sharedKey = false)
+            provider.setKey("first", LOCAL)
+            verify(rtcKeyProvider).setKey(eq(LOCAL), eq(0), eq("first".toByteArray()))
+
+            provider.setKey("k3", LOCAL, 3)
+            provider.setKey("k4", LOCAL, 4)
+            provider.setKeyIndex(LOCAL, 3)
+            provider.setKey("remote", REMOTE, 7)
+
+            provider.setKey("replacement", LOCAL)
+            verify(rtcKeyProvider).setKey(eq(LOCAL), eq(3), eq("replacement".toByteArray()))
+            provider.ratchetKey(LOCAL)
+            provider.ratchetKey(LOCAL, null)
+            verify(rtcKeyProvider, times(2)).ratchetKey(LOCAL, 3)
+            provider.exportKey(LOCAL)
+            provider.exportKey(LOCAL, null)
+            verify(rtcKeyProvider, times(2)).exportKey(LOCAL, 3)
+            assertEquals(3, provider.getLatestKeyIndex(LOCAL))
+
+            provider.ratchetKey(REMOTE)
+            verify(rtcKeyProvider).ratchetKey(REMOTE, 7)
+
+            // Explicit indexes, including 0, keep their meaning.
+            provider.ratchetKey(LOCAL, 0)
+            verify(rtcKeyProvider).ratchetKey(LOCAL, 0)
         }
     }
 
