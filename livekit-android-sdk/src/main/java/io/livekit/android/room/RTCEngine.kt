@@ -948,18 +948,18 @@ internal constructor(
                 if (dataEncryptionEnabled && e2EEManager != null) {
                     val encryptedPacketPayload = dataPacket.asEncryptedPacketPayload()
                     if (encryptedPacketPayload != null) {
+                        // Never fall back to sending the packet unencrypted.
                         val encryptedData = e2EEManager.encrypt(encryptedPacketPayload.toByteArray())
-                        if (encryptedData != null) {
-                            dataPacket = with(dataPacket.toBuilder()) {
-                                encryptedPacket = with(LivekitModels.EncryptedPacket.newBuilder()) {
-                                    encryptedValue = ByteString.copyFrom(encryptedData.payload)
-                                    iv = ByteString.copyFrom(encryptedData.iv)
-                                    keyIndex = encryptedData.keyIndex
-                                    encryptionType = LivekitModels.Encryption.Type.GCM
-                                    build()
-                                }
+                            ?: return Result.failure(IllegalStateException("failed to encrypt data packet, is a key set for the current key index?"))
+                        dataPacket = with(dataPacket.toBuilder()) {
+                            encryptedPacket = with(LivekitModels.EncryptedPacket.newBuilder()) {
+                                encryptedValue = ByteString.copyFrom(encryptedData.payload)
+                                iv = ByteString.copyFrom(encryptedData.iv)
+                                keyIndex = encryptedData.keyIndex
+                                encryptionType = LivekitModels.Encryption.Type.GCM
                                 build()
                             }
+                            build()
                         }
                     }
                 }

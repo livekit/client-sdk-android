@@ -81,6 +81,25 @@ class DataPacketCryptorMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(
     }
 
     @Test
+    fun failedEncryptionDoesNotSendPlaintext() = runTest {
+        room.e2eeOptions = E2EEOptions(
+            keyProvider = NoopKeyProvider(),
+        )
+
+        connect()
+
+        val e2eeManager = room.e2eeManager!!
+        e2eeManager.dataChannelEncryptionEnabled = true
+        // Encrypting returns null when there's no key at the current index.
+        e2eeManager.dataPacketCryptorManager = object : DataPacketCryptorManager by ReversingDataPacketCryptorManager() {
+            override fun encrypt(participantId: Participant.Identity, keyIndex: Int, payload: ByteArray): EncryptedPacket? = null
+        }
+
+        assertTrue(room.localParticipant.publishData("1234".toByteArray()).isFailure)
+        assertEquals(0, pubDataChannel.sentBuffers.size)
+    }
+
+    @Test
     fun receivesDataDecrypted() = runTest {
         room.e2eeOptions = E2EEOptions(
             keyProvider = NoopKeyProvider(),
