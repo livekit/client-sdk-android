@@ -100,7 +100,8 @@ class BaseKeyProvider(
 
     // The native key ring is clamped this way (<= 0 -> default, > 256 -> 256) and wraps an
     // installed index by its size. Recorded indexes must be the slot actually written: senders
-    // are stamped with them, and native looks the stamp up without a bounds check.
+    // are stamped with them, and native doesn't wrap the stamp when looking it up. Native also
+    // checks incoming frames against the size it was given, not the clamped one, so pass this.
     private val effectiveKeyRingSize: Int =
         if (keyRingSize <= 0) defaultKeyRingSize else minOf(keyRingSize, maxKeyRingSize)
 
@@ -118,7 +119,7 @@ class BaseKeyProvider(
         ratchetWindowSize,
         uncryptedMagicBytes.toByteArray(),
         failureTolerance,
-        keyRingSize,
+        effectiveKeyRingSize,
         discardFrameWhenCryptorNotReady,
         keyDerivationAlgorithm,
         keySize.bits,

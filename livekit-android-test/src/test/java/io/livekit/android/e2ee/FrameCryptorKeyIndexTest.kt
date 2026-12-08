@@ -397,16 +397,31 @@ class FrameCryptorKeyIndexTest : BaseTest() {
 
     @Test
     fun ringSizeIsClampedLikeNative() {
-        mockedFactory().use {
+        mockedFactory().use { factory ->
+            fun verifyNativeRingSize(size: Int) = factory.verify {
+                FrameCryptorFactory.createFrameCryptorKeyProvider(
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    eq(size),
+                    any(),
+                    any(),
+                    any(),
+                )
+            }
             whenever(rtcKeyProvider.setSharedKey(any(), any())).thenReturn(true)
 
             // <= 0 falls back to the default ring (16).
             val zero = BaseKeyProvider(keyRingSize = 0)
+            verifyNativeRingSize(16)
             zero.setSharedKey("key", 17)
             assertEquals(1, zero.getLatestKeyIndex(LOCAL))
 
             // > 256 is capped at 256.
             val oversized = BaseKeyProvider(keyRingSize = 300)
+            verifyNativeRingSize(256)
             oversized.setSharedKey("key", 257)
             assertEquals(1, oversized.getLatestKeyIndex(LOCAL))
             oversized.setSharedKey("key", 255)
