@@ -21,7 +21,6 @@ import io.livekit.android.events.RoomEvent
 import io.livekit.android.room.RTCEngine
 import io.livekit.android.room.ReconnectType
 import io.livekit.android.room.Room
-import io.livekit.android.room.SignalClient
 import io.livekit.android.room.participant.Participant
 import io.livekit.android.test.MockE2ETest
 import io.livekit.android.test.assert.assertIsClass
@@ -41,10 +40,13 @@ import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.ParameterizedRobolectricTestRunner
 import java.nio.ByteBuffer
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class IncomingDataTrackManagerMockE2ETest : MockE2ETest() {
+@RunWith(ParameterizedRobolectricTestRunner::class)
+class IncomingDataTrackManagerMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePeerConnection) {
 
     @Test
     fun subscriberDataTrackChannelForwardsPacketsToIncomingManager() = runTest {
@@ -332,29 +334,13 @@ class IncomingDataTrackManagerMockE2ETest : MockE2ETest() {
     }
 
     private fun openSubscriberDataTrackChannel(): MockDataChannel {
-        val channel = MockDataChannel(RTCEngine.DATA_TRACK_DATA_CHANNEL_LABEL)
-        getSubscriberPeerConnection().observer?.onDataChannel(channel)
-        return channel
+        return openIncomingDataChannel(RTCEngine.DATA_TRACK_DATA_CHANNEL_LABEL)
     }
 
     private fun receiveDataTrackPacket(channel: MockDataChannel, payload: ByteArray) {
         channel.simulateBufferReceived(
             DataChannel.Buffer(ByteBuffer.wrap(payload), true),
         )
-    }
-
-    private fun reconnectWebsocket() {
-        wsFactory.listener.onOpen(wsFactory.ws, createOpenResponse(wsFactory.request))
-        val softReconnectParam = wsFactory.request.url
-            .queryParameter(SignalClient.CONNECT_QUERY_RECONNECT)
-            ?.toIntOrNull()
-            ?: 0
-
-        if (softReconnectParam == 0) {
-            simulateMessageFromServer(TestData.JOIN)
-        } else {
-            simulateMessageFromServer(TestData.RECONNECT)
-        }
     }
 
     private fun remoteParticipant() =

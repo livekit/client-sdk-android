@@ -37,12 +37,12 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
+import org.robolectric.ParameterizedRobolectricTestRunner
 import java.nio.ByteBuffer
 
 @ExperimentalCoroutinesApi
-@RunWith(RobolectricTestRunner::class)
-class LocalAudioTrackMockE2ETest : MockE2ETest() {
+@RunWith(ParameterizedRobolectricTestRunner::class)
+class LocalAudioTrackMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePeerConnection) {
 
     @Test
     fun defaultFeatures() = runTest {

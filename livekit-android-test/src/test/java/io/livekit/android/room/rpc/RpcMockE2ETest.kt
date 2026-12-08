@@ -37,13 +37,13 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
+import org.robolectric.ParameterizedRobolectricTestRunner
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 
 @ExperimentalCoroutinesApi
-@RunWith(RobolectricTestRunner::class)
-class RpcMockE2ETest : MockE2ETest() {
+@RunWith(ParameterizedRobolectricTestRunner::class)
+class RpcMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePeerConnection) {
 
     lateinit var pubDataChannel: MockDataChannel
     lateinit var subDataChannel: MockDataChannel
@@ -62,9 +62,7 @@ class RpcMockE2ETest : MockE2ETest() {
         val pubPeerConnection = component.rtcEngine().getPublisherPeerConnection() as MockPeerConnection
         pubDataChannel = pubPeerConnection.dataChannels[RTCEngine.RELIABLE_DATA_CHANNEL_LABEL] as MockDataChannel
 
-        val subPeerConnection = component.rtcEngine().getSubscriberPeerConnection() as MockPeerConnection
-        subDataChannel = MockDataChannel(RTCEngine.RELIABLE_DATA_CHANNEL_LABEL)
-        subPeerConnection.observer?.onDataChannel(subDataChannel)
+        subDataChannel = openIncomingDataChannel()
     }
 
     private fun createAck(requestId: String) =

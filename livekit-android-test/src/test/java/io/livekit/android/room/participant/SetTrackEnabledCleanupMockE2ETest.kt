@@ -54,7 +54,7 @@ import org.mockito.Mockito.never
 import org.mockito.Mockito.verify
 import org.mockito.kotlin.any
 import org.mockito.kotlin.anyOrNull
-import org.robolectric.RobolectricTestRunner
+import org.robolectric.ParameterizedRobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 
 /**
@@ -63,8 +63,8 @@ import org.robolectric.Shadows.shadowOf
  * not publish, at every suspension point.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
-@RunWith(RobolectricTestRunner::class)
-class SetTrackEnabledCleanupMockE2ETest : MockE2ETest() {
+@RunWith(ParameterizedRobolectricTestRunner::class)
+class SetTrackEnabledCleanupMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePeerConnection) {
 
     private lateinit var screenCapturers: MockedConstruction<ScreenCapturerAndroid>
     private var projectionCallback: LocalScreencastVideoTrack.MediaProjectionCallback? = null

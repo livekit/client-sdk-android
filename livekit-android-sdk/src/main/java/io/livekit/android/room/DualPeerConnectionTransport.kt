@@ -99,12 +99,12 @@ internal class DualPeerConnectionTransport(
         return publisher.setRemoteDescription(answer, offerId)
     }
 
-    override fun trackIdForReceiver(receiver: RtpReceiver): String? {
-        return null
+    override fun setReceiverMid(receiverId: String, mid: String) {
+        // Not needed for dual transport.
     }
 
-    override suspend fun attachBoundTracks() {
-        // Not needed for dual transport.
+    override fun trackIdForReceiver(receiver: RtpReceiver): String? {
+        return null
     }
 
     override suspend fun handleMediaSectionsRequirement(requirement: LivekitRtc.MediaSectionsRequirement) {

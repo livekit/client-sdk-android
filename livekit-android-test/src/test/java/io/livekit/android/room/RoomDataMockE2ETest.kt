@@ -21,8 +21,6 @@ import io.livekit.android.events.RoomEvent
 import io.livekit.android.test.MockE2ETest
 import io.livekit.android.test.assert.assertIsClass
 import io.livekit.android.test.events.EventCollector
-import io.livekit.android.test.mock.MockDataChannel
-import io.livekit.android.test.mock.MockPeerConnection
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import livekit.LivekitModels.DataPacket
 import livekit.LivekitModels.UserPacket
@@ -30,16 +28,17 @@ import livekit.org.webrtc.DataChannel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.ParameterizedRobolectricTestRunner
 import java.nio.ByteBuffer
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class RoomDataMockE2ETest : MockE2ETest() {
+@RunWith(ParameterizedRobolectricTestRunner::class)
+class RoomDataMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePeerConnection) {
     @Test
     fun dataReceivedEvent() = runTest {
         connect()
-        val subPeerConnection = component.rtcEngine().getSubscriberPeerConnection() as MockPeerConnection
-        val subDataChannel = MockDataChannel(RTCEngine.RELIABLE_DATA_CHANNEL_LABEL)
-        subPeerConnection.observer?.onDataChannel(subDataChannel)
+        val subDataChannel = openIncomingDataChannel()
 
         val collector = EventCollector(room.events, coroutineRule.scope)
         val dataPacket = with(DataPacket.newBuilder()) {
@@ -67,9 +66,7 @@ class RoomDataMockE2ETest : MockE2ETest() {
     @Test
     fun dataReceivedReportsSenderIdentityWithoutParticipant() = runTest {
         connect()
-        val subPeerConnection = component.rtcEngine().getSubscriberPeerConnection() as MockPeerConnection
-        val subDataChannel = MockDataChannel(RTCEngine.RELIABLE_DATA_CHANNEL_LABEL)
-        subPeerConnection.observer?.onDataChannel(subDataChannel)
+        val subDataChannel = openIncomingDataChannel()
 
         val collector = EventCollector(room.events, coroutineRule.scope)
         // Data sent by the Server API, or by a participant that has already left, has no
@@ -100,9 +97,7 @@ class RoomDataMockE2ETest : MockE2ETest() {
     @Test
     fun dropsUndecodableDataPacket() = runTest {
         connect()
-        val subPeerConnection = component.rtcEngine().getSubscriberPeerConnection() as MockPeerConnection
-        val subDataChannel = MockDataChannel(RTCEngine.RELIABLE_DATA_CHANNEL_LABEL)
-        subPeerConnection.observer?.onDataChannel(subDataChannel)
+        val subDataChannel = openIncomingDataChannel()
 
         val collector = EventCollector(room.events, coroutineRule.scope)
         // A truncated protobuf field rather than a DataPacket.

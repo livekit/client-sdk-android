@@ -93,16 +93,19 @@ internal interface Transport {
     ): Either<Unit, String?>
 
     /**
-     * @return the track ID the server mapped to the media section [receiver] receives on, or null
-     * if there is no mapping and the track ID has to come from the track's stream instead.
+     * Records that the receiver [receiverId] receives on the media section [mid], as the peer
+     * connection reported it. [trackIdForReceiver] resolves a receiver through this record
+     * instead of the peer connection's transceivers, because reading those disposes every
+     * transceiver the peer connection handed out earlier.
      */
-    fun trackIdForReceiver(receiver: RtpReceiver): String?
+    fun setReceiverMid(receiverId: String, mid: String)
 
     /**
-     * Attaches the received tracks the server has bound to a track ID and that are not attached
-     * as it yet, such as those whose publication had not arrived when the binding did.
+     * @return the track ID the server mapped to the media section [receiver] receives on, or null
+     * if there is no mapping and the track ID has to come from the track's stream instead.
+     * [close] does not clear the mapping, so a receiver resolves the same way after it.
      */
-    suspend fun attachBoundTracks()
+    fun trackIdForReceiver(receiver: RtpReceiver): String?
 
     /**
      * Ensures there are at least as many receive-only media sections as the server requires

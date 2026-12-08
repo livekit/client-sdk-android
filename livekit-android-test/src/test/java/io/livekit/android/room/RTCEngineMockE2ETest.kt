@@ -52,17 +52,24 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeFalse
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
+import org.robolectric.ParameterizedRobolectricTestRunner
 import java.io.IOException
 
 @ExperimentalCoroutinesApi
-@RunWith(RobolectricTestRunner::class)
-class RTCEngineMockE2ETest : MockE2ETest() {
+@RunWith(ParameterizedRobolectricTestRunner::class)
+class RTCEngineMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePeerConnection) {
 
     lateinit var rtcEngine: RTCEngine
+
+    /**
+     * The ID of the first offer the client sends after connecting. With a single peer connection
+     * the offer bundled with the join request already took the first ID.
+     */
+    private val firstRenegotiationOfferId = if (singlePeerConnection) 2 else 1
 
     @Before
     fun setupRTCEngine() {
@@ -79,6 +86,7 @@ class RTCEngineMockE2ETest : MockE2ETest() {
 
     @Test
     fun dualPeerConnectionOfferDoesNotOfferToReceive() = runTest {
+        assumeFalse(singlePeerConnection)
         connect()
 
         val constraints = negotiatePublisherOffer()
@@ -116,6 +124,7 @@ class RTCEngineMockE2ETest : MockE2ETest() {
                 url = TestData.EXAMPLE_URL,
                 token = "token",
                 options = ConnectOptions(
+                    singlePeerConnection = singlePeerConnection,
                     rtcConfig = PeerConnection.RTCConfiguration(emptyList()).apply {
                         iceTransportsType = PeerConnection.IceTransportsType.RELAY
                     },
@@ -198,6 +207,8 @@ class RTCEngineMockE2ETest : MockE2ETest() {
 
     @Test
     fun iceSubscriberConnect() = runTest {
+        // The server offers on the subscriber only when there are two peer connections.
+        assumeFalse(singlePeerConnection)
         connect()
         assertEquals(
             TestData.OFFER.offer.sdp,
@@ -255,7 +266,7 @@ class RTCEngineMockE2ETest : MockE2ETest() {
 
         assertEquals("local_offer", sentRequest.offer.sdp)
         assertEquals("offer", sentRequest.offer.type)
-        assertEquals(1, sentRequest.offer.id) // Offer id must match answer id
+        assertEquals(firstRenegotiationOfferId, sentRequest.offer.id) // Offer id must match answer id
         assertEquals(PeerConnection.SignalingState.STABLE, publisher.signalingState())
         assertEquals(PeerConnection.PeerConnectionState.CONNECTED, publisher.connectionState())
     }
@@ -284,7 +295,7 @@ class RTCEngineMockE2ETest : MockE2ETest() {
 
         val publisher = rtcEngine.getPublisherPeerConnection() as MockPeerConnection
 
-        for (i in 1..3) {
+        for (i in 0..2) {
             ws.clearRequests()
             publisher.observer?.onRenegotiationNeeded()
             advanceUntilIdle()
@@ -298,7 +309,7 @@ class RTCEngineMockE2ETest : MockE2ETest() {
 
             assertEquals("local_offer", sentRequest.offer.sdp)
             assertEquals("offer", sentRequest.offer.type)
-            assertEquals(i, sentRequest.offer.id) // Offer id must match answer id
+            assertEquals(firstRenegotiationOfferId + i, sentRequest.offer.id) // Offer id must match answer id
             assertEquals(PeerConnection.SignalingState.STABLE, publisher.signalingState())
             assertEquals(PeerConnection.PeerConnectionState.CONNECTED, publisher.connectionState())
         }
@@ -492,7 +503,11 @@ class RTCEngineMockE2ETest : MockE2ETest() {
         wsFactory.listener.onOpen(wsFactory.ws, createOpenResponse(wsFactory.request))
         simulateMessageFromServer(TestData.RECONNECT)
 
-        val sid = wsFactory.request.url.queryParameter(SignalClient.CONNECT_QUERY_PARTICIPANT_SID)
+        val sid = if (singlePeerConnection) {
+            joinRequest().participantSid
+        } else {
+            wsFactory.request.url.queryParameter(SignalClient.CONNECT_QUERY_PARTICIPANT_SID)
+        }
         assertEquals(TestData.JOIN.join.participant.sid, sid)
     }
 
@@ -537,6 +552,30 @@ class RTCEngineMockE2ETest : MockE2ETest() {
         val replay2 = DataPacket.parseFrom(pubDataChannel.sentPayloads[2])
         assertArrayEquals(payload, replay1.user.payload.toByteArray())
         assertArrayEquals(payload, replay2.user.payload.toByteArray())
+    }
+
+    /**
+     * Regression for https://github.com/livekit/client-sdk-android/issues/1063: the reliable buffer
+     * must be trimmed on send, even when the channel's buffered amount never changes.
+     */
+    @Test
+    fun reliableBufferTrimsOnSendWithoutBufferedAmountChange() = runTest {
+        connect()
+        val pubDataChannel = getPublisherPeerConnection()
+            .dataChannels[RTCEngine.RELIABLE_DATA_CHANNEL_LABEL] as MockDataChannel
+
+        // 50 x 60 KB = 3 MB, past the 2.5 MB retry allowance; bufferedAmount stays 0 throughout.
+        val packetCount = 50
+        repeat(packetCount) {
+            assertTrue(room.localParticipant.publishData(ByteArray(60_000)).isSuccess)
+        }
+        pubDataChannel.clearSentBuffers()
+
+        assertTrue(rtcEngine.resendReliableMessagesForResume(0).isSuccess)
+
+        val replayedSequences = pubDataChannel.sentPayloads.map { DataPacket.parseFrom(it).sequence }
+        assertTrue("oldest packets should be trimmed, got $replayedSequences", replayedSequences.first() > 1)
+        assertEquals(packetCount, replayedSequences.last())
     }
 
     @Test

@@ -20,6 +20,7 @@ import io.livekit.android.test.mock.MockRtpReceiver
 import io.livekit.android.test.mock.MockRtpSender
 import livekit.org.webrtc.RtpTransceiver.RtpTransceiverDirection
 import org.mockito.Mockito
+import org.mockito.kotlin.any
 import java.util.UUID
 
 object MockRtpTransceiver {
@@ -67,5 +68,48 @@ object MockRtpTransceiver {
         }
 
         return mock
+    }
+
+    /**
+     * Disposes [transceiver] and returns a new transceiver for the same media section, as
+     * libwebrtc does for each transceiver when a peer connection's transceivers are read.
+     * The disposed transceiver and its sender and receiver throw when used.
+     */
+    fun refresh(transceiver: RtpTransceiver): RtpTransceiver {
+        val mediaType = transceiver.mediaType
+        val direction = transceiver.direction
+        val mid = transceiver.mid
+        val sender = transceiver.sender
+        val receiver = transceiver.receiver
+
+        val replacement = Mockito.mock(RtpTransceiver::class.java)
+        Mockito.`when`(replacement.mediaType).then { mediaType }
+        Mockito.`when`(replacement.direction).then { direction }
+        Mockito.`when`(replacement.mid).then { mid }
+        if (sender != null) {
+            val newSender = MockRtpSender.create(id = sender.id(), encodings = sender.parameters.encodings)
+            Mockito.`when`(replacement.sender).then { newSender }
+        }
+        if (receiver != null) {
+            val newReceiver = MockRtpReceiver.create(id = receiver.id())
+            Mockito.`when`(replacement.receiver).then { newReceiver }
+        }
+
+        val transceiverDisposed = IllegalStateException("RtpTransceiver has been disposed.")
+        Mockito.doThrow(transceiverDisposed).`when`(transceiver).mediaType
+        Mockito.doThrow(transceiverDisposed).`when`(transceiver).direction
+        Mockito.doThrow(transceiverDisposed).`when`(transceiver).mid
+        Mockito.doThrow(transceiverDisposed).`when`(transceiver).isStopped
+        Mockito.doThrow(transceiverDisposed).`when`(transceiver).stopInternal()
+        if (sender != null) {
+            val senderDisposed = IllegalStateException("RtpSender has been disposed.")
+            Mockito.doThrow(senderDisposed).`when`(sender).id()
+            Mockito.doThrow(senderDisposed).`when`(sender).parameters
+            Mockito.doThrow(senderDisposed).`when`(sender).setParameters(any())
+        }
+        if (receiver != null) {
+            Mockito.doThrow(IllegalStateException("RtpReceiver has been disposed.")).`when`(receiver).id()
+        }
+        return replacement
     }
 }

@@ -19,11 +19,9 @@ package io.livekit.android.room.datatrack
 import io.livekit.android.e2ee.E2EEOptions
 import io.livekit.android.room.RTCEngine
 import io.livekit.android.room.ReconnectType
-import io.livekit.android.room.SignalClient
 import io.livekit.android.test.MockE2ETest
 import io.livekit.android.test.mock.MockDataChannel
 import io.livekit.android.test.mock.SignalRequestHandler
-import io.livekit.android.test.mock.TestData
 import io.livekit.android.test.mock.e2ee.NoopKeyProvider
 import io.livekit.android.test.util.toPBByteString
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -40,10 +38,13 @@ import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.ParameterizedRobolectricTestRunner
 import uniffi.livekit_datatrack.PublishException
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class OutgoingDataTrackManagerMockE2ETest : MockE2ETest() {
+@RunWith(ParameterizedRobolectricTestRunner::class)
+class OutgoingDataTrackManagerMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePeerConnection) {
 
     @Test
     fun publishDataTrackUsesInjectedLocalManager() = runTest {
@@ -185,7 +186,11 @@ class OutgoingDataTrackManagerMockE2ETest : MockE2ETest() {
         disconnectPeerConnection()
         testScheduler.advanceTimeBy(1000)
         yield()
-        assertTrue(publish.isActive)
+        // A single peer connection is created ahead of the join, and the mock opens its
+        // replacement channel at once, so only the dual publisher is still waiting here.
+        if (!singlePeerConnection) {
+            assertTrue(publish.isActive)
+        }
 
         reconnectWebsocket()
         connectPeerConnection()
@@ -306,18 +311,4 @@ class OutgoingDataTrackManagerMockE2ETest : MockE2ETest() {
 
     private fun publisherDataTrackChannel() =
         getPublisherPeerConnection().dataChannels[RTCEngine.DATA_TRACK_DATA_CHANNEL_LABEL] as MockDataChannel
-
-    private fun reconnectWebsocket() {
-        wsFactory.listener.onOpen(wsFactory.ws, createOpenResponse(wsFactory.request))
-        val softReconnectParam = wsFactory.request.url
-            .queryParameter(SignalClient.CONNECT_QUERY_RECONNECT)
-            ?.toIntOrNull()
-            ?: 0
-
-        if (softReconnectParam == 0) {
-            simulateMessageFromServer(TestData.JOIN)
-        } else {
-            simulateMessageFromServer(TestData.RECONNECT)
-        }
-    }
 }
