@@ -86,7 +86,7 @@ LiveKit for Android is available as a Maven package.
 ```groovy title="build.gradle"
 ...
 dependencies {
-  def livekit_version = "2.31.0"
+  def livekit_version = "2.32.0"
 
   implementation "io.livekit:livekit-android:$livekit_version"
 

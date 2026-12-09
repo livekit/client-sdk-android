@@ -1,5 +1,33 @@
 # client-sdk-android
 
+## 2.32.0
+
+### Minor Changes
+
+- Add `LiveKit.enableFlexFec` to negotiate FlexFEC, and `RemoteTrackPublication.setFecProtection` to request FlexFEC repair packets from the server for a subscribed video track, with disabled, adaptive, fixed and minimum modes and low, medium and high levels. - [#1071](https://github.com/livekit/client-sdk-android/pull/1071) ([@cloudwebrtc](https://github.com/cloudwebrtc))
+- Add frame metadata for video tracks. A publisher can send a capture timestamp, a frame ID and its own user data with each video frame, carried in a trailer after the encoded frame, and subscribers look them up by RTP timestamp. The format is the same as the JavaScript and Rust SDKs, so metadata works between them, with or without end-to-end encryption. - [#1073](https://github.com/livekit/client-sdk-android/pull/1073) ([@davidliu](https://github.com/davidliu))
+  
+  To publish, set `frameMetadata` on `VideoTrackPublishOptions` or `VideoTrackPublishDefaults`. By default the SDK sends the frame's capture time as wall-clock time and a per-track frame ID; supply your own values with `LocalVideoTrack.frameMetadataProvider`, or on the frames your video processor emits. To read them, call `RemoteVideoTrack.lookupFrameMetadata(frame.rtpTimestamp)` from a video sink. `TrackPublication.frameMetadataFeatures` lists the fields a track's publisher declared, as `FrameMetadataFeature` values. `FrameMetadata`, `FrameMetadataFeature`, `FrameMetadataProvider`, `frameMetadataProvider`, `frameMetadataFeatures` and `lookupFrameMetadata` are in beta and need an opt-in to `@Beta`; the publish options don't, so `copy()` on the publish option classes works as before. User data isn't encrypted under end-to-end encryption, so the server can read it.
+  
+  `E2EEManager.addPublishedTrack`, `addSubscribedTrack`, `removePublishedTrack` and `removeSubscribedTrack` are now internal. They were only meant for the SDK's own use.
+  
+  `LocalVideoTrack.restartTrack` now moves backup codec senders to the new track as well. Before, backup codec video stopped after a restart.
+- `ConnectOptions.singlePeerConnection` now defaults to true, so a room publishes and receives on one peer connection. A server without the `/rtc/v1` signal path is still joined with a publisher and a subscriber. Pass `ConnectOptions(singlePeerConnection = false)` to always use the two peer connections. - [#1081](https://github.com/livekit/client-sdk-android/pull/1081) ([@changt](https://github.com/changt))
+
+### Patch Changes
+
+- Fix a crash that could happen when the room fully reconnects while a backup video codec is being published. - [#1073](https://github.com/livekit/client-sdk-android/pull/1073) ([@davidliu](https://github.com/davidliu))
+- Fix data messages, data streams and RPCs being sent unencrypted when data channel encryption is enabled but no key is set for the current key index. Sending now fails instead. - [#1085](https://github.com/livekit/client-sdk-android/pull/1085) ([@davidliu](https://github.com/davidliu))
+- Fix memory usage growing steadily for as long as a room stays connected. - [#1077](https://github.com/livekit/client-sdk-android/pull/1077) ([@davidliu](https://github.com/davidliu))
+- Recover from brief signalling failures with a resume instead of a full reconnect, so published tracks and subscriptions survive more reconnects. Full reconnect is still used once the session can no longer be resumed. - [#1083](https://github.com/livekit/client-sdk-android/pull/1083) ([@xianshijing-lk](https://github.com/xianshijing-lk))
+- Fix `IllegalStateException` from a published video track in single peer connection mode once a remote track has been received. Resolving the remote track read the peer connection's transceivers, which disposes the transceivers that local tracks hold, so unpublishing the video track or reading its stats threw. The media section of a received track is now taken from the track callback instead. - [#1082](https://github.com/livekit/client-sdk-android/pull/1082) ([@changt](https://github.com/changt))
+- Update libwebrtc to 150.7871.08. It reports a received track again when a media section that is already receiving gains a stream, so the SDK no longer scans the receivers after each answer in single peer connection mode. - [#1078](https://github.com/livekit/client-sdk-android/pull/1078) ([@changt](https://github.com/changt))
+  
+  This version also drops encrypted frames that are too short to decrypt, keeps the H.264 PPS id readable in E2EE keyframes, and fixes a native observer leak in `FrameCryptor.setObserver`.
+- Update libwebrtc to 150.7871.10. It adds the packet trailer transformer that frame metadata uses, and turns on DTLS post-quantum key exchange (X25519MLKEM768) by default. - [#1073](https://github.com/livekit/client-sdk-android/pull/1073) ([@davidliu](https://github.com/davidliu))
+  
+  This version also fixes a crash in the FlexFEC send stats for streams without a FlexFEC SSRC, and adds `usernameFragment` to `IceCandidate`.
+
 ## 2.31.0
 
 ### Minor Changes
