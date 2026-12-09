@@ -16,6 +16,7 @@
 
 package io.livekit.android.room.framemetadata
 
+import android.os.SystemClock
 import io.livekit.android.room.track.FrameMetadata
 import io.livekit.android.room.track.FrameMetadataProvider
 import io.livekit.android.room.track.FrameMetadataPublishOptions
@@ -25,6 +26,7 @@ import io.livekit.android.util.LKLog
 import livekit.org.webrtc.VideoFrame
 import livekit.org.webrtc.VideoProcessor
 import livekit.org.webrtc.VideoSink
+import kotlin.math.abs
 
 /**
  * The last step of a local video track's processing chain. It wraps whatever processor the track
@@ -92,10 +94,11 @@ internal class FrameMetadataStampingProcessor(
  * track's source and processor are replaced.
  */
 internal class FrameMetadataStampState(
-    // WebRTC's clock, which is CLOCK_MONOTONIC on Android, the same as System.nanoTime(). Not
-    // TimestampAligner.getRtcTimeNanos(): it creates a native Environment on every call and never
-    // frees it.
-    private val rtcTimeNanos: () -> Long = { System.nanoTime() },
+    // The two clocks that capturers stamp frames with; see defaultTimestampUs. The monotonic one
+    // isn't read with TimestampAligner.getRtcTimeNanos(): it creates a native Environment on every
+    // call and never frees it.
+    private val monotonicNanos: () -> Long = { System.nanoTime() },
+    private val bootTimeNanos: () -> Long = { SystemClock.elapsedRealtimeNanos() },
     private val wallTimeMillis: () -> Long = { System.currentTimeMillis() },
     initialFrameId: Long = 1L,
 ) {
@@ -169,10 +172,17 @@ internal class FrameMetadataStampState(
         }
     }
 
-    // The frame's capture time, moved from WebRTC's monotonic clock to wall-clock time.
+    // The frame's capture time on the wall clock. Frames reach this processor before WebRTC aligns
+    // their timestamps, so they're on the capturer's clock: usually boot time for camera frames,
+    // which counts deep sleep, and the monotonic clock for screen share, which doesn't. The two
+    // differ by the time the device has slept since boot, so the frame is converted with the one
+    // it's closer to. On a device that hasn't slept, they agree.
     private fun defaultTimestampUs(frame: VideoFrame): Long {
-        val offsetNanos = wallTimeMillis() * 1_000_000L - rtcTimeNanos()
-        val timestampUs = (frame.timestampNs + offsetNanos) / 1_000L
+        val captureNanos = frame.timestampNs
+        val monotonicNow = monotonicNanos()
+        val bootNow = bootTimeNanos()
+        val now = if (abs(bootNow - captureNanos) < abs(monotonicNow - captureNanos)) bootNow else monotonicNow
+        val timestampUs = (captureNanos + wallTimeMillis() * 1_000_000L - now) / 1_000L
         return if (timestampUs > 0) timestampUs else 0L
     }
 

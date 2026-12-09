@@ -40,10 +40,12 @@ class FrameMetadataStampingTest {
     private fun frame(timestampNs: Long = 4_000_000_000L, metadata: RtcFrameMetadata? = null) =
         VideoFrame(buffer, 0, timestampNs, metadata)
 
-    // WebRTC's clock at 5 s and the wall clock at 1,700,000,000,000 ms, so a frame captured at
-    // 4 s on WebRTC's clock is 1 s before the wall-clock time.
+    // The monotonic clock at 5 s, boot time an hour ahead of it, as on a device that has slept for
+    // an hour since boot, and the wall clock at 1,700,000,000,000 ms. So a frame captured at 4 s on
+    // the monotonic clock is 1 s before the wall-clock time.
     private fun state(initialFrameId: Long = 1L) = FrameMetadataStampState(
-        rtcTimeNanos = { 5_000_000_000L },
+        monotonicNanos = { MONOTONIC_NOW_NS },
+        bootTimeNanos = { MONOTONIC_NOW_NS + HOUR_NS },
         wallTimeMillis = { 1_700_000_000_000L },
         initialFrameId = initialFrameId,
     )
@@ -78,6 +80,17 @@ class FrameMetadataStampingTest {
 
         assertEquals(1_699_999_999_000_000L, metadata.userTimestampUs)
         assertEquals(0L, metadata.frameId)
+    }
+
+    // Camera frames are usually stamped with boot time, which counts deep sleep.
+    @Test
+    fun defaultTimestampConvertsFramesStampedWithBootTime() {
+        val state = state()
+        state.arm(FrameMetadataPublishOptions(timestamp = true, frameId = false))
+
+        val metadata = state.stamp(frame(timestampNs = 4_000_000_000L + HOUR_NS)).frameMetadata!!
+
+        assertEquals(1_699_999_999_000_000L, metadata.userTimestampUs)
     }
 
     @Test
@@ -251,5 +264,10 @@ class FrameMetadataStampingTest {
         val inOrder = Mockito.inOrder(inner)
         inOrder.verify(inner).setSink(Mockito.notNull())
         inOrder.verify(inner).setSink(null)
+    }
+
+    companion object {
+        private const val MONOTONIC_NOW_NS = 5_000_000_000L
+        private const val HOUR_NS = 3_600_000_000_000L
     }
 }
