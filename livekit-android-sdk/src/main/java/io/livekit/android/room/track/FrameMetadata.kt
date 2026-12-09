@@ -62,6 +62,19 @@ data class FrameMetadata(
  * To send your own values, use [LocalVideoTrack.frameMetadataProvider]. They're sent even for a field whose option is off, as
  * long as at least one option is on.
  *
+ * To send a timestamp and frame ID with every camera track, including ones published with
+ * [setCameraEnabled][io.livekit.android.room.participant.LocalParticipant.setCameraEnabled]:
+ *
+ * ```
+ * room.videoTrackPublishDefaults = room.videoTrackPublishDefaults.copy(
+ *     frameMetadata = FrameMetadataPublishOptions(timestamp = true, frameId = true),
+ * )
+ * ```
+ *
+ * For a single track, set it on the
+ * [VideoTrackPublishOptions][io.livekit.android.room.participant.VideoTrackPublishOptions] passed to
+ * [publishVideoTrack][io.livekit.android.room.participant.LocalParticipant.publishVideoTrack].
+ *
  * @property timestamp Send a timestamp with each frame. By default it's the frame's capture time,
  * in wall-clock microseconds. If your video processor changes frame timestamps, supply your own.
  * @property frameId Send a frame ID with each frame. By default it's a per-track counter starting
