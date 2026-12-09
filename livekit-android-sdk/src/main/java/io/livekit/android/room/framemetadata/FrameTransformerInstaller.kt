@@ -31,7 +31,8 @@ import javax.inject.Inject
  * a sender encrypts and then adds the trailer, so the trailer stays readable; a receiver strips the
  * trailer and then decrypts. With only one, it installs that one directly.
  *
- * It holds no state. A chain it creates is returned so the caller can dispose it.
+ * It holds no state. A chain it installs is returned so the caller can dispose it. If installing a
+ * chain throws, the chain is disposed here and the exception is rethrown.
  *
  * @suppress
  */
@@ -58,7 +59,19 @@ internal constructor(
         setTransformer: (FrameTransformer) -> Unit,
     ): FrameTransformerChain? {
         if (first != null && second != null) {
-            return factory.createChain(first, second).also { setTransformer(it) }
+            val chain = factory.createChain(first, second)
+            // The caller only owns a chain that's returned, so dispose it here if installing it
+            // throws, for example on a sender or receiver disposed during teardown.
+            var installed = false
+            try {
+                setTransformer(chain)
+                installed = true
+            } finally {
+                if (!installed) {
+                    chain.dispose()
+                }
+            }
+            return chain
         }
         val single = first ?: second ?: return null
         setTransformer(single)
