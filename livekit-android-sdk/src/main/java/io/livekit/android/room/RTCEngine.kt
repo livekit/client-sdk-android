@@ -42,6 +42,9 @@ import io.livekit.android.room.participant.ParticipantTrackPermission
 import io.livekit.android.room.track.TrackException
 import io.livekit.android.room.util.MediaConstraintKeys
 import io.livekit.android.room.util.waitUntilConnected
+import io.livekit.android.telemetry.RTCTelemetry
+import io.livekit.android.telemetry.Telemetry
+import io.livekit.android.telemetry.guarded
 import io.livekit.android.util.CloseableCoroutineScope
 import io.livekit.android.util.Either
 import io.livekit.android.util.FlowObservable
@@ -65,9 +68,15 @@ import io.livekit.android.webrtc.peerconnection.RTCThreadToken
 import io.livekit.android.webrtc.peerconnection.executeBlockingOnRTCThread
 import io.livekit.android.webrtc.peerconnection.launchBlockingOnRTCThread
 import io.livekit.android.webrtc.toProtoSessionDescription
+import io.livekit.ffi.TelemetryScope
+import io.livekit.ffi.TelemetrySpan
+import io.livekit.ffi.telemetryDisconnectReason
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -99,6 +108,10 @@ import livekit.org.webrtc.RtpSender
 import livekit.org.webrtc.RtpTransceiver
 import livekit.org.webrtc.RtpTransceiver.RtpTransceiverInit
 import livekit.org.webrtc.SessionDescription
+import uniffi.livekit_telemetry.SpanName
+import uniffi.livekit_telemetry.SpanOutcome
+import uniffi.livekit_telemetry.SpanStep
+import uniffi.livekit_telemetry.TelemetryReconnectReason
 import java.nio.ByteBuffer
 import javax.inject.Inject
 import javax.inject.Named
@@ -109,6 +122,7 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import uniffi.livekit_telemetry.DisconnectReason as FfiDisconnectReason
 
 /**
  * @suppress
@@ -127,6 +141,37 @@ internal constructor(
     private val incomingDataTrackManager: IncomingDataTrackManager,
 ) : SignalClient.Listener {
     internal var listener: Listener? = null
+
+    /**
+     * The Room's telemetry scope; null when telemetry is off. Bound on the engine's and the signal
+     * client's coroutines, so the Room handlers they drive log under the Room's session.
+     */
+    internal var telemetryScope: TelemetryScope? = null
+        set(value) {
+            field = value
+            client.telemetryScope = value
+        }
+
+    /**
+     * The Room's open `lk.connect` span while the user-initiated connect runs; the checkpoints
+     * are stamped here and in [SignalClient].
+     */
+    internal var connectSpan: TelemetrySpan? = null
+        set(value) {
+            field = value
+            client.connectSpan = value
+        }
+
+    /** The Room's RTC instrument; the signal client hands it a manual subscribe's intent. */
+    internal var rtcTelemetry: RTCTelemetry?
+        get() = client.rtcTelemetry
+        set(value) {
+            client.rtcTelemetry = value
+        }
+
+    /** Why this session ended, for telemetry, when the SDK's enum says less: the server's Leave reason, or a reconnect that gave up. */
+    @Volatile
+    internal var disconnectReasonForTelemetry: FfiDisconnectReason? = null
 
     /**
      * When the current connection attempt began, taken at the top of [joinImpl]. Cleared once the
@@ -163,7 +208,7 @@ internal constructor(
             ConnectionState.DISCONNECTED -> {
                 LKLog.d { "primary ICE disconnected" }
                 if (oldVal == ConnectionState.CONNECTED) {
-                    reconnect()
+                    reconnect(primaryFailureReason())
                 }
             }
 
@@ -279,9 +324,11 @@ internal constructor(
         roomOptions: RoomOptions,
     ): JoinResponse {
         coroutineScope.close()
-        coroutineScope = CloseableCoroutineScope(SupervisorJob() + ioDispatcher)
+        coroutineScope = CloseableCoroutineScope(SupervisorJob() + ioDispatcher + Telemetry.currentScope.asContextElement(telemetryScope))
         sessionUrl = url
         sessionToken = token
+        disconnectReasonForTelemetry = null
+        updateTelemetryServer()
         connectOptions = options
         lastRoomOptions = roomOptions
         return joinImpl(url, token, options, roomOptions)
@@ -355,6 +402,10 @@ internal constructor(
                 throw e
             }
         }
+        guarded {
+            connectSpan?.step(SpanStep.Signal)
+            connectSpan?.step(SpanStep.JoinRecv)
+        }
         ensureActive()
 
         // The session now lives at this url, which is not necessarily the one it started on: a
@@ -388,6 +439,7 @@ internal constructor(
         isSubscriberPrimary = !effectiveOptions.singlePeerConnection && joinResponse.subscriberPrimary
 
         configure(joinResponse, effectiveOptions)
+        guarded { connectSpan?.step(SpanStep.PcCreated) }
         // The publisher created above needs the attempt's start time before its first offer, in
         // case video is published before the primary transport connects.
         transport?.publisher?.setConnectStartedAt(startedAtMs)
@@ -462,7 +514,7 @@ internal constructor(
                     // Also reconnect on publisher disconnect
                     publisherObserver.connectionChangeListener = { newState ->
                         if (newState.isDisconnected()) {
-                            reconnect()
+                            reconnect(TelemetryReconnectReason.PUBLISHER_FAILED)
                         }
                     }
                 } else {
@@ -644,10 +696,20 @@ internal constructor(
         signalSessionState = SignalSessionState(ended = true)
     }
 
-    private fun abortPendingPublishTracks() {
+    /**
+     * The app is disconnecting: ends the signal session and aborts each pending publish with
+     * [cause] as its abort's cause, so the publish reports a stop, not a failure. Runs before the
+     * leave request, as the server's answer to it and the closing socket abort without a cause.
+     */
+    internal fun stopPendingPublishes(cause: CancellationException) {
+        endSignalSession()
+        abortPendingPublishTracks(cause)
+    }
+
+    private fun abortPendingPublishTracks(cause: CancellationException? = null) {
         synchronized(pendingTrackResolvers) {
             pendingTrackResolvers.values.forEach {
-                it.resumeWithException(TrackException.PublishException("pending track aborted"))
+                it.resumeWithException(TrackException.PublishException("pending track aborted", cause))
             }
             pendingTrackResolvers.clear()
         }
@@ -656,9 +718,20 @@ internal constructor(
     /**
      * reconnect Signal and PeerConnections
      */
+    @VisibleForTesting(otherwise = VisibleForTesting.PACKAGE_PRIVATE)
+    fun reconnect() = reconnect(TelemetryReconnectReason.DEBUG)
+
+    /** Which peer connection failed, for telemetry: a single peer connection is the whole transport. */
+    private fun primaryFailureReason() = when {
+        connectOptions?.singlePeerConnection == true -> TelemetryReconnectReason.TRANSPORT_FAILED
+        isSubscriberPrimary -> TelemetryReconnectReason.SUBSCRIBER_FAILED
+        else -> TelemetryReconnectReason.PUBLISHER_FAILED
+    }
+
+    /** One reconnect cycle = one `lk.reconnect` span; attempts are its checkpoints. */
     @Synchronized
     @VisibleForTesting(otherwise = VisibleForTesting.PACKAGE_PRIVATE)
-    fun reconnect() {
+    internal fun reconnect(reason: TelemetryReconnectReason) {
         if (reconnectingJob?.isActive == true) {
             LKLog.d { "Reconnection is already in progress" }
             return
@@ -676,7 +749,8 @@ internal constructor(
         val forceFullReconnect = fullReconnectOnNext
         fullReconnectOnNext = false
         endSignalSession()
-        val job = coroutineScope.launch {
+        val reconnectSpan = guarded { telemetryScope?.start(SpanName.Reconnect(reason), null) }
+        val job = coroutineScope.launch(Telemetry.currentSpan.asContextElement(reconnectSpan)) {
             var hasResumedOnce = false
             var hasReconnectedOnce = false
 
@@ -743,6 +817,7 @@ internal constructor(
                     ReconnectType.FORCE_SOFT_RECONNECT -> false
                     ReconnectType.FORCE_FULL_RECONNECT -> true
                 }
+                guarded { reconnectSpan?.step(SpanStep.Attempt((retries + 1).toUInt(), isFullReconnect)) }
 
                 // A resume names a participant that only exists on the node its session was
                 // established on, so it has to go back to the same url. Failing over to another
@@ -874,6 +949,7 @@ internal constructor(
                         outgoingDataTrackManager.republishTracks()
                     }
                     incomingDataTrackManager.resendSubscriptionUpdates()
+                    guarded { reconnectSpan?.end(SpanOutcome.OK, null) }
                     listener?.onPostReconnect(isFullReconnect)
                     return@launch
                 }
@@ -893,12 +969,16 @@ internal constructor(
                 }
             }
 
+            val gaveUp = !isClosed // else disconnect() won
+            guarded { if (gaveUp) reconnectSpan?.fail("ReconnectFailed") else reconnectSpan?.cancel() }
+            if (gaveUp) disconnectReasonForTelemetry = FfiDisconnectReason.RECONNECT_FAILED
             close("Failed reconnecting")
             listener?.onEngineDisconnected(DisconnectReason.UNKNOWN_REASON)
         }
 
         reconnectingJob = job
         job.invokeOnCompletion { cause ->
+            guarded { reconnectSpan?.takeIf { !it.isEnded() }?.cancel() }
             if (reconnectingJob == job) {
                 reconnectingJob = null
             }
@@ -908,7 +988,7 @@ internal constructor(
             // earlier and reconnect() would bail on the job that is making the call.
             if (cause == null && fullReconnectOnNext && !isClosed) {
                 LKLog.d { "Full reconnect requested during recovery, dispatching." }
-                reconnect()
+                reconnect(TelemetryReconnectReason.SIGNAL_DISCONNECTED)
             }
         }
     }
@@ -1384,6 +1464,9 @@ internal constructor(
 
         internal const val TARGET_DATA_PACKET_SIZE = 15 * 1024 // 15 KB
 
+        /** A report WebRTC never delivers (its connection closed meanwhile) is skipped after this long. */
+        private const val STATS_TIMEOUT_MS = 5_000L
+
         /**
          * Corresponds to the max-message-size in SDP. Attempting to send packets
          * over this size will cause the data channel to close, so this must be enforced
@@ -1441,7 +1524,7 @@ internal constructor(
                         // The offer sent with the join request could not be applied, so this
                         // peer connection cannot be negotiated. Rejoin with a new one.
                         fullReconnectOnNext = true
-                        reconnect()
+                        reconnect(TelemetryReconnectReason.TRANSPORT_FAILED)
                     }
                 }
             }
@@ -1513,7 +1596,7 @@ internal constructor(
         LKLog.i { "received close event: $reason, code: $code" }
         endSignalSession()
         abortPendingPublishTracks()
-        reconnect()
+        reconnect(TelemetryReconnectReason.SIGNAL_DISCONNECTED)
     }
 
     override fun onRemoteMuteChanged(trackSid: String, muted: Boolean) {
@@ -1555,6 +1638,7 @@ internal constructor(
 
             else -> {
                 close()
+                disconnectReasonForTelemetry = guarded { telemetryDisconnectReason(leave.reason.number) }
                 val disconnectReason = leave.reason.convert()
                 listener?.onEngineDisconnected(disconnectReason)
             }
@@ -1587,6 +1671,14 @@ internal constructor(
     override fun onRefreshToken(token: String) {
         sessionToken = token
         regionUrlProvider?.token = token
+        updateTelemetryServer()
+    }
+
+    /** Telemetry uploads with the Room's latest token, at join and on every refresh, to the URL the app gave. */
+    private fun updateTelemetryServer() {
+        val url = regionUrlProvider?.serverUrl?.toString() ?: sessionUrl ?: return
+        val token = sessionToken ?: return
+        guarded { telemetryScope?.setServer(url, token) }
     }
 
     override fun onLocalTrackUnpublished(trackUnpublished: LivekitRtc.TrackUnpublishedResponse) {
@@ -1815,6 +1907,26 @@ internal constructor(
         }
 
         client.sendSyncState(syncState)
+    }
+
+    /** Runs [action] on the RTC thread, suspending rather than blocking the caller. */
+    internal suspend fun <T> onRTCThread(action: () -> T): T? = launchBlockingOnRTCThread(rtcThreadToken) { action() }
+
+    /**
+     * Each peer connection's whole report, publisher first, suspending rather than blocking.
+     * [request] makes each getStats() call, or refuses it (false): then no further one is made.
+     */
+    internal suspend fun peerStats(request: (() -> Unit) -> Boolean): List<RTCStatsReport> {
+        val reports = mutableListOf<RTCStatsReport>()
+        // One peer connection in single peer connection mode: its subscriber is its publisher.
+        val connections = transport?.let { listOf(it.publisher, it.subscriber).distinct() }.orEmpty()
+        for (connection in connections) {
+            val report = CompletableDeferred<RTCStatsReport>()
+            val requested = connection.withPeerConnection { request { getStats { report.complete(it) } } } ?: continue
+            if (!requested) break
+            withTimeoutOrNull(STATS_TIMEOUT_MS) { report.await() }?.let(reports::add)
+        }
+        return reports
     }
 
     fun getPublisherRTCStats(callback: RTCStatsCollectorCallback) {

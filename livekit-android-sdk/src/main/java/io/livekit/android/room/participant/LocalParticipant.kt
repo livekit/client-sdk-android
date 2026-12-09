@@ -69,17 +69,28 @@ import io.livekit.android.room.track.screencapture.ScreenCaptureParams
 import io.livekit.android.room.track.toPacketTrailerFeatures
 import io.livekit.android.room.util.EncodingUtils
 import io.livekit.android.rpc.RpcError
+import io.livekit.android.telemetry.MicrophoneCapture
+import io.livekit.android.telemetry.Telemetry
+import io.livekit.android.telemetry.end
+import io.livekit.android.telemetry.errorType
+import io.livekit.android.telemetry.guarded
+import io.livekit.android.telemetry.spanTrack
 import io.livekit.android.util.LKLog
 import io.livekit.android.util.flow
 import io.livekit.android.util.rethrowIfCancellationSignal
 import io.livekit.android.webrtc.sortVideoCodecPreferences
+import io.livekit.ffi.TelemetryScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -100,6 +111,8 @@ import livekit.org.webrtc.RtpTransceiver.RtpTransceiverInit
 import livekit.org.webrtc.SurfaceTextureHelper
 import livekit.org.webrtc.VideoCapturer
 import livekit.org.webrtc.VideoProcessor
+import uniffi.livekit_telemetry.SpanName
+import uniffi.livekit_telemetry.SpanOutcome
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.util.Collections
@@ -132,6 +145,8 @@ internal constructor(
     private val rpcClientManager: RpcClientManager,
     private val rpcServerManager: RpcServerManager,
     private val frameMetadataManager: FrameMetadataManager,
+    /** This component's audio device module's capture, as telemetry counts its failures. */
+    internal val microphoneCapture: MicrophoneCapture,
 ) : Participant(Sid(""), null, coroutineDispatcher),
     OutgoingDataStreamManager by outgoingDataStreamManager,
     RpcManager {
@@ -157,6 +172,9 @@ internal constructor(
     private val sourcePubLocks = Track.Source.entries.associateWith { Mutex() }
 
     internal val enabledPublishVideoCodecs = Collections.synchronizedList(mutableListOf<Codec>())
+
+    /** The Room's telemetry scope, for the `lk.publish` span; null when telemetry is off. */
+    internal var telemetryScope: TelemetryScope? = null
 
     private var defaultAudioTrack: LocalAudioTrack? = null
     private var defaultVideoTrack: LocalVideoTrack? = null
@@ -496,6 +514,7 @@ internal constructor(
             LKLog.w { "Attempting to publish a disposed track, ignoring." }
             return false
         }
+        microphoneCapture.starting() // the audio device module records once the track is sent
 
         val encodings = listOf(
             RtpParameters.Encoding(null, true, null).apply {
@@ -506,7 +525,7 @@ internal constructor(
         )
         var publication: LocalTrackPublication? = null
         try {
-            publication = publishTrackImpl(
+            publication = publishTrackSpanned(
                 track = track,
                 options = options,
                 requestConfig = {
@@ -601,7 +620,7 @@ internal constructor(
 
         var publication: LocalTrackPublication? = null
         try {
-            publication = publishTrackImpl(
+            publication = publishTrackSpanned(
                 track = track,
                 options = options,
                 requestConfig = {
@@ -659,11 +678,15 @@ internal constructor(
     }
 
     /**
+     * One publish = one `lk.publish` span, under a still-running ambient span (the connect span
+     * for a pre-connect microphone), and ambient itself while [publishTrackImpl] runs, so the
+     * publish's own warnings point at it.
+     *
      * @throws TrackException.PublishException thrown when the publish fails. see [TrackException.PublishException.message] for details.
      * @return true if the track publish was successful.
      */
     @Throws(TrackException.PublishException::class)
-    private suspend fun publishTrackImpl(
+    private suspend fun publishTrackSpanned(
         track: Track,
         options: TrackPublishOptions,
         requestConfig: AddTrackRequest.Builder.() -> Unit,
@@ -674,8 +697,30 @@ internal constructor(
             LKLog.w { "Attempting to publish a disposed track, ignoring." }
             return null
         }
+        val parent = Telemetry.currentSpan.get()?.takeIf { guarded { !it.isEnded() } == true }
+        val span = guarded { telemetryScope?.start(SpanName.Publish, parent) }
+        try {
+            return withContext(Telemetry.currentSpan.asContextElement(span)) {
+                publishTrackImpl(track, options, requestConfig, encodings, publishListener)
+            }
+        } finally {
+            // A cancellation that wins before withContext runs the publish leaves the span to us.
+            val active = currentCoroutineContext().isActive
+            guarded { span?.takeIf { !it.isEnded() }?.run { if (active) fail("PublishException") else cancel() } }
+        }
+    }
 
-        fun onPublishFailure(e: TrackException.PublishException, triggerEvent: Boolean = true) {
+    @Throws(TrackException.PublishException::class)
+    private suspend fun publishTrackImpl(
+        track: Track,
+        options: TrackPublishOptions,
+        requestConfig: AddTrackRequest.Builder.() -> Unit,
+        encodings: List<RtpParameters.Encoding> = emptyList(),
+        publishListener: PublishListener? = null,
+    ): LocalTrackPublication? {
+        val span = Telemetry.currentSpan.get() // this publish's own, from publishTrackSpanned
+        fun onPublishFailure(e: TrackException.PublishException, triggerEvent: Boolean = true, spanCause: Throwable = e) {
+            guarded { span?.end(spanCause) }
             publishListener?.onPublishFailure(e)
             if (triggerEvent) {
                 eventBus.postEvent(ParticipantEvent.LocalTrackPublicationFailed(this, track, e), scope)
@@ -687,6 +732,7 @@ internal constructor(
         }
 
         val trackSource = Track.Source.fromProto(addTrackRequestBuilder.source ?: LivekitModels.TrackSource.UNRECOGNIZED)
+        guarded { spanTrack(track.kind, trackSource)?.let { span?.setTrack(it) } }
         if (!hasPermissionsToPublish(trackSource)) {
             val exception = TrackException.PublishException("Failed to publish track, insufficient permissions")
             onPublishFailure(exception)
@@ -799,6 +845,16 @@ internal constructor(
             // so no need to call negotiate manually.
         }
 
+        fun addTrackFailed(e: Exception, stop: CancellationException?): TrackInfo? {
+            if (stop != null) {
+                LKLog.d(e) { "Add track stopped by Room.disconnect()" }
+            } else {
+                LKLog.e(e, telemetryMessage = "Failed to add the track on the server: ${e.errorType()}") { "Failed to add track" }
+            }
+            onPublishFailure(TrackException.PublishException("Failed to publish track", e), spanCause = stop ?: e)
+            return null
+        }
+
         suspend fun requestAddTrack(): TrackInfo? {
             return try {
                 engine.addTrack(
@@ -808,10 +864,18 @@ internal constructor(
                     stream = options.stream,
                     builder = addTrackRequestBuilder,
                 )
+            } catch (e: CancellationException) {
+                // Control flow, rethrown: only a failure that returns null is reported here.
+                onPublishFailure(TrackException.PublishException("Failed to publish track", e), spanCause = e)
+                throw e
+            } catch (e: TrackException.PublishException) {
+                // Room.disconnect() aborts the request with its cancellation as the cause: a stop, not
+                // a failure. Every other abort (failed join, server leave, lost signal connection) has none.
+                // Coroutines' stack-trace recovery can resume with a copy whose cause is the original abort.
+                val stop = generateSequence<Throwable>(e) { it.cause }.firstOrNull { it !is TrackException.PublishException }
+                addTrackFailed(e, stop = stop as? CancellationException)
             } catch (e: Exception) {
-                onPublishFailure(TrackException.PublishException("Failed to publish track", e))
-                e.rethrowIfCancellationSignal()
-                null
+                addTrackFailed(e, stop = null)
             }
         }
 
@@ -867,6 +931,10 @@ internal constructor(
                     // finds the transformer.
                     frameMetadataManager.addPublishedTrack(track, (options as? VideoTrackPublishOptions)?.frameMetadata)
                 }
+                guarded {
+                    spanTrack(track.kind, trackSource, publication.sid)?.let { span?.setTrack(it) }
+                    span?.end(SpanOutcome.OK, null)
+                }
                 addTrackPublication(publication)
                 LKLog.v { "add track publication $publication" }
 
@@ -875,6 +943,8 @@ internal constructor(
                 eventBus.postEvent(ParticipantEvent.LocalTrackPublished(this, publication), scope)
             }
         } finally {
+            val active = currentCoroutineContext().isActive
+            guarded { span?.takeIf { !it.isEnded() }?.run { if (active) fail("PublishException") else cancel() } }
             if (publication == null) {
                 // Negotiation can win the race against a failed or cancelled add track request.
                 // Without a publication there is no unpublish to stop the transceiver, so it
@@ -1288,7 +1358,8 @@ internal constructor(
             // v1 RPC request
             packet.hasRpcRequest() -> {
                 val rpcRequest = packet.rpcRequest
-                scope.launch {
+                // The handler's warnings belong to this Room's trace, as on the v2 path.
+                scope.launch(Telemetry.currentScope.asContextElement(telemetryScope)) {
                     rpcServerManager.handleIncomingRpcRequest(
                         callerIdentity = Identity(packet.participantIdentity),
                         rpcRequest = rpcRequest,

@@ -1,5 +1,5 @@
 /*
- * Copyright 2023-2024 LiveKit, Inc.
+ * Copyright 2023-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -29,6 +29,7 @@ import io.livekit.android.stats.NetworkType
 import io.livekit.android.test.mock.MockNetworkCallbackRegistry
 import io.livekit.android.test.mock.MockWebSocketFactory
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import javax.inject.Singleton
@@ -36,15 +37,20 @@ import javax.inject.Singleton
 @Module
 object TestWebModule {
 
+    /** What every HTTP request answers while set; unset, the request fails as before. */
+    @Volatile
+    var answer: ((Request) -> Response)? = null
+
     @Provides
     @Singleton
     fun okHttpClient(): OkHttpClient {
         return OkHttpClient.Builder()
-            .addInterceptor {
+            .addInterceptor { chain ->
                 // Don't make actual network calls
-                Response.Builder()
-                    .code(200)
-                    .build()
+                answer?.invoke(chain.request())
+                    ?: Response.Builder()
+                        .code(200)
+                        .build()
             }
             .build()
     }
