@@ -71,6 +71,7 @@ import io.livekit.android.rpc.RpcError
 import io.livekit.android.util.LKLog
 import io.livekit.android.util.flow
 import io.livekit.android.util.rethrowIfCancellationSignal
+import io.livekit.android.webrtc.peerconnection.launchBlockingOnRTCThread
 import io.livekit.android.webrtc.sortVideoCodecPreferences
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Job
@@ -1451,9 +1452,13 @@ internal constructor(
             simulcastTrack.transceiver = transceiver
             // The backup codec sender shares the primary's metadata transformer: the source and the
             // frames are the same. No send stream exists yet, so this doesn't recreate one. It's
-            // installed under the track's lock so an unpublish can't dispose it in the meantime.
-            track.withFrameMetadataTransformer { transformer ->
-                transformer?.let { transceiver.sender.setFrameTransformer(it) }
+            // installed on the RTC thread so it can't overlap the peer connection disposing the
+            // sender, and under the track's lock so an unpublish can't dispose the transformer in
+            // the meantime.
+            launchBlockingOnRTCThread(track.rtcThreadToken) {
+                track.withFrameMetadataTransformer { transformer ->
+                    transformer?.let { transceiver.sender.setFrameTransformer(it) }
+                }
             }
             val trackRequest = AddTrackRequest.newBuilder().apply {
                 sid = existingPublication.sid

@@ -47,6 +47,7 @@ import io.livekit.android.test.mock.e2ee.NoopKeyProvider
 import io.livekit.android.test.mock.room.track.createMockLocalAudioTrack
 import io.livekit.android.test.util.toPBByteString
 import io.livekit.android.util.toOkioByteString
+import io.livekit.android.webrtc.peerconnection.overrideExecutorAndDispatcher
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import livekit.LivekitModels
 import livekit.LivekitModels.PacketTrailerFeature
@@ -72,6 +73,8 @@ import org.mockito.Mockito
 import org.mockito.Mockito.mock
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
+import java.util.concurrent.AbstractExecutorService
+import java.util.concurrent.TimeUnit
 import livekit.org.webrtc.FrameMetadata as RtcFrameMetadata
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -187,6 +190,26 @@ class FrameMetadataMockE2ETest : MockE2ETest() {
         assertTrue(track.frameMetadataStampState.isArmed)
         verifySingleInstall(track.sender!!, transformer)
         assertTrue(factory.chains.isEmpty())
+    }
+
+    @Test
+    fun sendInstallRunsOnTheRtcThread() = runTest {
+        connect()
+        val track = createLocalTrack()
+        room.localParticipant.publishVideoTrack(track, VideoTrackPublishOptions(frameMetadata = metadataOptions))
+        // Read before stubbing: the getter calls into the transceiver mock.
+        val sender = track.sender!!
+        val executor = RecordingRtcExecutor()
+        overrideExecutorAndDispatcher(executor, coroutineRule.dispatcher)
+        var installedOnRtcThread: Boolean? = null
+        Mockito.doAnswer {
+            installedOnRtcThread = executor.isRunningTask
+            null
+        }.`when`(sender).setFrameTransformer(Mockito.any())
+
+        room.installSendTransformers(track, null)
+
+        assertEquals(true, installedOnRtcThread)
     }
 
     @Test
@@ -452,6 +475,24 @@ class FrameMetadataMockE2ETest : MockE2ETest() {
     }
 
     @Test
+    fun receiveInstallRunsOnTheRtcThread() = runTest {
+        connect()
+        joinRemoteParticipant(listOf(PacketTrailerFeature.PTF_USER_TIMESTAMP))
+        val receiver = subscribeRemoteVideo()
+        val executor = RecordingRtcExecutor()
+        overrideExecutorAndDispatcher(executor, coroutineRule.dispatcher)
+        var installedOnRtcThread: Boolean? = null
+        Mockito.doAnswer {
+            installedOnRtcThread = executor.isRunningTask
+            null
+        }.`when`(receiver).setFrameTransformer(Mockito.any())
+
+        room.installReceiveTransformers(remoteVideoTrack(), null)
+
+        assertEquals(true, installedOnRtcThread)
+    }
+
+    @Test
     fun remotePublicationExposesTheDeclaredFeatures() = runTest {
         connect()
         joinRemoteParticipant(listOf(PacketTrailerFeature.PTF_USER_TIMESTAMP, PacketTrailerFeature.PTF_USER_DATA))
@@ -639,4 +680,35 @@ class FrameMetadataMockE2ETest : MockE2ETest() {
         val capabilities = wsFactory.request.url.queryParameter("capabilities")!!.split(",")
         assertTrue(capabilities.contains("CAP_PACKET_TRAILER"))
     }
+}
+
+/**
+ * Runs tasks inline on the calling thread, as the tests' default RTC executor does, and records
+ * whether one is running, so a test can tell whether a call went through the RTC executor.
+ */
+private class RecordingRtcExecutor : AbstractExecutorService() {
+    private val running = ThreadLocal.withInitial { false }
+
+    val isRunningTask: Boolean
+        get() = running.get()
+
+    override fun execute(command: Runnable) {
+        val wasRunning = running.get()
+        running.set(true)
+        try {
+            command.run()
+        } finally {
+            running.set(wasRunning)
+        }
+    }
+
+    override fun shutdown() {}
+
+    override fun shutdownNow(): MutableList<Runnable> = mutableListOf()
+
+    override fun isShutdown() = false
+
+    override fun isTerminated() = false
+
+    override fun awaitTermination(timeout: Long, unit: TimeUnit) = true
 }

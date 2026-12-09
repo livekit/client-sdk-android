@@ -97,6 +97,7 @@ import io.livekit.android.util.flowDelegate
 import io.livekit.android.util.invoke
 import io.livekit.android.util.rethrowIfCancellationSignal
 import io.livekit.android.webrtc.getFilteredStats
+import io.livekit.android.webrtc.peerconnection.executeBlockingOnRTCThread
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -1670,6 +1671,9 @@ constructor(
     /**
      * Installs a published track's cryptor and frame metadata transformer, whichever it has, on its
      * sender in a single install.
+     *
+     * It runs on the RTC thread, so it can't overlap the peer connection disposing the sender.
+     * Callers must not hold the frame metadata manager's lock or a track's.
      */
     internal fun installSendTransformers(track: Track, frameCryptor: FrameCryptor?) {
         val sender = when (track) {
@@ -1677,20 +1681,25 @@ constructor(
             is LocalAudioTrack -> track.sender
             else -> null
         } ?: return
-        // Installs under the track's lock so an unpublish can't dispose the transformer in the
-        // meantime. The chain is kept after that lock is released: the manager's lock is taken
-        // before a track's, never after. setChain disposes the chain if the track was removed.
-        val chain = if (track is LocalVideoTrack) {
-            track.withFrameMetadataTransformer { frameTransformerInstaller.installSend(sender, frameCryptor, it) }
-        } else {
-            frameTransformerInstaller.installSend(sender, frameCryptor, null)
+        executeBlockingOnRTCThread(track.rtcThreadToken) {
+            // Installs under the track's lock so an unpublish can't dispose the transformer in the
+            // meantime. The chain is kept after that lock is released: the manager's lock is taken
+            // before a track's, never after. setChain disposes the chain if the track was removed.
+            val chain = if (track is LocalVideoTrack) {
+                track.withFrameMetadataTransformer { frameTransformerInstaller.installSend(sender, frameCryptor, it) }
+            } else {
+                frameTransformerInstaller.installSend(sender, frameCryptor, null)
+            }
+            frameMetadataManager.setChain(track, chain)
         }
-        frameMetadataManager.setChain(track, chain)
     }
 
     /**
      * Installs a subscribed track's frame metadata transformer and cryptor, whichever it has, on its
      * receiver in a single install.
+     *
+     * It runs on the RTC thread, so it can't overlap the peer connection disposing the receiver.
+     * Callers must not hold the frame metadata manager's lock or a track's.
      */
     internal fun installReceiveTransformers(track: Track, frameCryptor: FrameCryptor?) {
         val receiver = when (track) {
@@ -1698,8 +1707,10 @@ constructor(
             is RemoteAudioTrack -> track.receiver
             else -> null
         } ?: return
-        frameMetadataManager.installReceive(track) { metadataTransformer ->
-            frameTransformerInstaller.installReceive(receiver, metadataTransformer, frameCryptor)
+        executeBlockingOnRTCThread(track.rtcThreadToken) {
+            frameMetadataManager.installReceive(track) { metadataTransformer ->
+                frameTransformerInstaller.installReceive(receiver, metadataTransformer, frameCryptor)
+            }
         }
     }
 
