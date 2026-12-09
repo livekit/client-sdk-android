@@ -40,11 +40,11 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
+import org.robolectric.ParameterizedRobolectricTestRunner
 
 @ExperimentalCoroutinesApi
-@RunWith(RobolectricTestRunner::class)
-class RpcV2MockE2ETest : MockE2ETest() {
+@RunWith(ParameterizedRobolectricTestRunner::class)
+class RpcV2MockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePeerConnection) {
 
     private lateinit var pubDataChannel: MockDataChannel
     private lateinit var subDataChannel: MockDataChannel
@@ -55,9 +55,7 @@ class RpcV2MockE2ETest : MockE2ETest() {
         val pubPeerConnection = component.rtcEngine().getPublisherPeerConnection() as MockPeerConnection
         pubDataChannel = pubPeerConnection.dataChannels[RTCEngine.RELIABLE_DATA_CHANNEL_LABEL] as MockDataChannel
 
-        val subPeerConnection = component.rtcEngine().getSubscriberPeerConnection() as MockPeerConnection
-        subDataChannel = MockDataChannel(RTCEngine.RELIABLE_DATA_CHANNEL_LABEL)
-        subPeerConnection.observer?.onDataChannel(subDataChannel)
+        subDataChannel = openIncomingDataChannel()
     }
 
     /** Add the test's remote participant as a v2 (data-stream-capable) client. */

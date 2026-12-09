@@ -34,10 +34,13 @@ import livekit.org.webrtc.DataChannel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.ParameterizedRobolectricTestRunner
 import java.nio.ByteBuffer
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class DataPacketCryptorMockE2ETest : MockE2ETest() {
+@RunWith(ParameterizedRobolectricTestRunner::class)
+class DataPacketCryptorMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePeerConnection) {
 
     lateinit var pubDataChannel: MockDataChannel
     lateinit var subDataChannel: MockDataChannel
@@ -48,9 +51,7 @@ class DataPacketCryptorMockE2ETest : MockE2ETest() {
         val pubPeerConnection = component.rtcEngine().getPublisherPeerConnection() as MockPeerConnection
         pubDataChannel = pubPeerConnection.dataChannels[RTCEngine.RELIABLE_DATA_CHANNEL_LABEL] as MockDataChannel
 
-        val subPeerConnection = component.rtcEngine().getSubscriberPeerConnection() as MockPeerConnection
-        subDataChannel = MockDataChannel(RTCEngine.RELIABLE_DATA_CHANNEL_LABEL)
-        subPeerConnection.observer?.onDataChannel(subDataChannel)
+        subDataChannel = openIncomingDataChannel()
     }
 
     @Test
@@ -77,6 +78,25 @@ class DataPacketCryptorMockE2ETest : MockE2ETest() {
         val payload = LivekitModels.EncryptedPacketPayload.parseFrom(decryptedBytes)
 
         assertTrue(data.contentEquals(payload.user.payload.toByteArray()))
+    }
+
+    @Test
+    fun failedEncryptionDoesNotSendPlaintext() = runTest {
+        room.e2eeOptions = E2EEOptions(
+            keyProvider = NoopKeyProvider(),
+        )
+
+        connect()
+
+        val e2eeManager = room.e2eeManager!!
+        e2eeManager.dataChannelEncryptionEnabled = true
+        // Encrypting returns null when there's no key at the current index.
+        e2eeManager.dataPacketCryptorManager = object : DataPacketCryptorManager by ReversingDataPacketCryptorManager() {
+            override fun encrypt(participantId: Participant.Identity, keyIndex: Int, payload: ByteArray): EncryptedPacket? = null
+        }
+
+        assertTrue(room.localParticipant.publishData("1234".toByteArray()).isFailure)
+        assertEquals(0, pubDataChannel.sentBuffers.size)
     }
 
     @Test

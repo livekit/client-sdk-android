@@ -64,6 +64,7 @@ import io.livekit.android.webrtc.isDisconnected
 import io.livekit.android.webrtc.peerconnection.RTCThreadToken
 import io.livekit.android.webrtc.peerconnection.executeBlockingOnRTCThread
 import io.livekit.android.webrtc.peerconnection.launchBlockingOnRTCThread
+import io.livekit.android.webrtc.toProtoSessionDescription
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -103,6 +104,7 @@ import javax.inject.Inject
 import javax.inject.Named
 import javax.inject.Singleton
 import kotlin.coroutines.Continuation
+import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.time.Duration.Companion.milliseconds
@@ -186,6 +188,14 @@ internal constructor(
     @Volatile
     private var fullReconnectOnNext = false
 
+    /**
+     * Whether the server has turned resume off for this client, from the `ClientConfiguration` on
+     * the most recent join or reconnect response. A deployment that cannot serve resumes says so
+     * here, and sending one anyway only earns a rejection.
+     */
+    @Volatile
+    private var serverDisabledResume = false
+
     internal var reconnectPolicy: ReconnectPolicy = DefaultReconnectPolicy()
 
     private val pendingTrackResolvers: MutableMap<String, Continuation<LivekitModels.TrackInfo>> =
@@ -205,8 +215,14 @@ internal constructor(
     internal val serverInfo: ServerInfo?
         get() = client.serverInfo
 
-    private val publisherObserver = PublisherTransportObserver(this, client, rtcThreadToken)
+    private var publisherObserver: PublisherTransportObserver? = null
     private val subscriberObserver = SubscriberTransportObserver(this, client, rtcThreadToken)
+
+    // Publisher created ahead of a single peer connection join so its offer rides in the /rtc/v1
+    // request. configure adopts it into the transport and clears it; until then close disposes
+    // it, as does the next join.
+    private var earlyPublisher: PeerConnectionTransport? = null
+    private var earlyPublisherObserver: DuplexTransportObserver? = null
 
     internal var transport: Transport? = null
     private var reliableDataChannel: DataChannel? = null
@@ -298,8 +314,59 @@ internal constructor(
         if (connectionState == ConnectionState.DISCONNECTED) {
             connectionState = ConnectionState.CONNECTING
         }
-        val joinResponse = client.join(url, token, options, roomOptions)
+        var effectiveOptions = options
+        if (earlyPublisher != null) {
+            closeEarlyPublisher()
+        }
+        if (effectiveOptions.singlePeerConnection) {
+            val observer = DuplexTransportObserver(this@RTCEngine, client, rtcThreadToken)
+            val publisher = pctFactory.create(
+                makeRTCConfig(null, effectiveOptions),
+                observer,
+                observer,
+                singlePeerConnection = true,
+            )
+            earlyPublisherObserver = observer
+            earlyPublisher = publisher
+            createPublisherDataChannels(publisher)
+        }
+
+        val offerValue = when (val earlyOffer = earlyPublisher?.createInitialOffer(getPublisherOfferConstraints())) {
+            is Either.Left -> earlyOffer.value.sessionDescription.toProtoSessionDescription(earlyOffer.value.offerId)
+            else -> null
+        }
+
+        val joinResponse = try {
+            client.join(url, token, options, roomOptions, offerValue)
+        } catch (e: RoomException.ConnectException) {
+            // A server that predates /rtc/v1 answers that handshake with 404.
+            if (!options.singlePeerConnection || e.statusCode != 404) {
+                onError(e)
+                throw e
+            }
+            LKLog.w { "server has no /rtc/v1 path, retrying on the legacy path with dual peer connections" }
+            effectiveOptions = options.copy(singlePeerConnection = false)
+            connectOptions = effectiveOptions
+            closeEarlyPublisher()
+            try {
+                client.join(url, token, effectiveOptions, roomOptions)
+            } catch (e: RoomException.ConnectException) {
+                onError(e)
+                throw e
+            }
+        }
         ensureActive()
+
+        // The session now lives at this url, which is not necessarily the one it started on: a
+        // full reconnect may have failed over to another region. Record it so the next episode
+        // starts from here. A resume names a participant that only exists on this node, so
+        // resuming against the url the room was originally dialled with cannot succeed.
+        sessionUrl = url
+
+        // An absent ClientConfiguration yields the default instance, whose resumeConnection is
+        // UNSET rather than DISABLED, so this needs no presence check.
+        serverDisabledResume =
+            joinResponse.clientConfiguration.resumeConnection == LivekitModels.ClientConfigSetting.DISABLED
 
         if (joinResponse.hasParticipant()) {
             localParticipantIdentity = joinResponse.participant.identity
@@ -318,9 +385,9 @@ internal constructor(
         isClosed = false
         listener?.onSignalConnected(false)
 
-        isSubscriberPrimary = joinResponse.subscriberPrimary
+        isSubscriberPrimary = !effectiveOptions.singlePeerConnection && joinResponse.subscriberPrimary
 
-        configure(joinResponse, options)
+        configure(joinResponse, effectiveOptions)
         // The publisher created above needs the attempt's start time before its first offer, in
         // case video is published before the primary transport connects.
         transport?.publisher?.setConnectStartedAt(startedAtMs)
@@ -331,6 +398,7 @@ internal constructor(
         if (transport?.shouldNegotiatePublisherOnJoin(hasPublished) == true) {
             negotiatePublisher()
         }
+
         client.onReadyForResponses()
 
         return@coroutineScope joinResponse
@@ -347,6 +415,9 @@ internal constructor(
                     }
                 },
             ) {
+                val publisherObserver = earlyPublisherObserver ?: PublisherTransportObserver(this@RTCEngine, client, rtcThreadToken)
+                this@RTCEngine.publisherObserver = publisherObserver
+
                 participantSid = if (joinResponse.hasParticipant()) {
                     joinResponse.participant.sid
                 } else {
@@ -355,14 +426,16 @@ internal constructor(
 
                 // Setup peer connections
                 val rtcConfig = makeRTCConfig(Either.Left(joinResponse), connectOptions)
-                val publisher = pctFactory.create(
+
+                val publisher = earlyPublisher?.also {
+                    it.updateRTCConfig(rtcConfig)
+                    hasPublished = true
+                } ?: pctFactory.create(
                     rtcConfig,
                     publisherObserver,
                     publisherObserver,
+                    singlePeerConnection = connectOptions.singlePeerConnection,
                 )
-                val subscriber = runCatching { pctFactory.create(rtcConfig, subscriberObserver, null) }
-                    .onFailure { publisher.close() }
-                    .getOrThrow()
 
                 val connectionStateListener: PeerConnectionStateListener = { newState ->
                     LKLog.v { "onIceConnection new state: $newState" }
@@ -373,7 +446,7 @@ internal constructor(
                     }
                 }
 
-                if (joinResponse.subscriberPrimary) {
+                if (this@RTCEngine.isSubscriberPrimary) {
                     // in subscriber primary mode, server side opens sub data channels.
                     subscriberObserver.dataChannelListener = onDataChannel@{ dataChannel: DataChannel ->
                         when (dataChannel.label()) {
@@ -396,55 +469,33 @@ internal constructor(
                     publisherObserver.connectionChangeListener = connectionStateListener
                 }
 
-                transport = DualPeerConnectionTransport(
-                    publisher,
-                    subscriber,
-                    publisherObserver,
-                    subscriberObserver,
-                    joinResponse.subscriberPrimary,
-                    joinResponse.fastPublish,
-                )
+                if (connectOptions.singlePeerConnection) {
+                    transport = SinglePeerConnectionTransport(
+                        publisher,
+                        publisherObserver,
+                    )
+                } else {
+                    val subscriber = runCatching { pctFactory.create(rtcConfig, subscriberObserver, null) }
+                        .onFailure { publisher.close() }
+                        .getOrThrow()
 
-                ensureActive()
-                // data channels
-                val reliableInit = DataChannel.Init()
-                reliableInit.ordered = true
-                reliableDataChannel = publisher.withPeerConnection {
-                    createDataChannel(
-                        RELIABLE_DATA_CHANNEL_LABEL,
-                        reliableInit,
-                    ).also { dataChannel ->
-
-                        val dataChannelManager = DataChannelManager(dataChannel, DataChannelObserver(dataChannel), rtcThreadToken)
-                        reliableDataChannelManager = dataChannelManager
-                        dataChannel.registerObserver(dataChannelManager)
-                        reliableBufferedAmountJob?.cancel()
-                        reliableBufferedAmountJob = coroutineScope.launch {
-                            dataChannelManager::bufferedAmount.flow.collect { bufferedAmount ->
-                                synchronized(reliableStateLock) {
-                                    reliableMessageBuffer.trim(bufferedAmount)
-                                }
-                            }
-                        }
-                    }
+                    transport = DualPeerConnectionTransport(
+                        publisher,
+                        subscriber,
+                        publisherObserver,
+                        subscriberObserver,
+                        joinResponse.subscriberPrimary,
+                        joinResponse.fastPublish,
+                    )
                 }
 
                 ensureActive()
-                val lossyInit = DataChannel.Init()
-                lossyInit.ordered = false
-                lossyInit.maxRetransmits = 0
-                lossyDataChannel = publisher.withPeerConnection {
-                    createDataChannel(
-                        LOSSY_DATA_CHANNEL_LABEL,
-                        lossyInit,
-                    ).also { dataChannel ->
-                        lossyDataChannelManager = DataChannelManager(dataChannel, DataChannelObserver(dataChannel), rtcThreadToken)
-                        dataChannel.registerObserver(lossyDataChannelManager)
-                    }
+                if (earlyPublisher == null) {
+                    createPublisherDataChannels(publisher)
                 }
-
-                ensureActive()
-                createPublisherDataTrackChannel()
+                // The transport owns the publisher from here on.
+                earlyPublisher = null
+                earlyPublisherObserver = null
             }
         }
     }
@@ -518,6 +569,17 @@ internal constructor(
 
     fun close(reason: String = "Normal Closure") {
         if (isClosed) {
+            // A join that ends before its response leaves the engine closed with the early
+            // publisher still held.
+            if (earlyPublisher != null) {
+                executeBlockingOnRTCThread(rtcThreadToken) {
+                    runBlocking {
+                        configurationLock.withLock {
+                            closeEarlyPublisher()
+                        }
+                    }
+                }
+            }
             return
         }
         LKLog.v { "Close - $reason" }
@@ -551,25 +613,17 @@ internal constructor(
         executeBlockingOnRTCThread(rtcThreadToken) {
             runBlocking {
                 configurationLock.withLock {
-                    publisherObserver.connectionChangeListener = null
+                    publisherObserver?.connectionChangeListener = null
                     subscriberObserver.connectionChangeListener = null
                     transport?.close()
                     transport = null
-                    reliableBufferedAmountJob?.cancel()
-                    reliableBufferedAmountJob = null
-                    reliableDataChannelManager?.dispose()
-                    reliableDataChannelManager = null
-                    reliableDataChannel = null
+                    closeEarlyPublisher()
                     reliableDataChannelSubManager?.dispose()
                     reliableDataChannelSubManager = null
                     reliableDataChannelSub = null
-                    lossyDataChannelManager?.dispose()
-                    lossyDataChannelManager = null
-                    lossyDataChannel = null
                     lossyDataChannelSubManager?.dispose()
                     lossyDataChannelSubManager = null
                     lossyDataChannelSub = null
-                    dataTrackPublisherChannel.detach()
                     dataTrackDataChannelSub = null
                     isSubscriberPrimary = false
                 }
@@ -629,17 +683,13 @@ internal constructor(
             val reconnectStartTime = SystemClock.elapsedRealtime()
             val reconnectPolicy = this@RTCEngine.reconnectPolicy
 
-            for (retries in 0 until MAX_RECONNECT_RETRIES) {
-                // First try use previously valid url.
-                if (retries != 0) {
-                    try {
-                        url = regionUrlProvider?.getNextBestRegionUrl() ?: url
-                    } catch (e: Exception) {
-                        e.rethrowIfCancellationSignal()
-                        LKLog.d(e) { "Exception while getting next best region url while reconnecting." }
-                    }
-                }
+            // Whether the next attempt may still resume. A resume keeps the peer connections, the
+            // published tracks and the buffered reliable messages, so it is worth more than the
+            // single try it used to get -- but only for as long as the server still has a
+            // participant to resume onto. See [RESUME_WINDOW_MS].
+            var mayResume = !forceFullReconnect
 
+            for (retries in 0 until MAX_RECONNECT_RETRIES) {
                 ensureActive()
                 if (retries != 0) {
                     yield()
@@ -663,11 +713,49 @@ internal constructor(
                 LKLog.i { "Reconnecting to signal, attempt ${retries + 1}" }
                 delay(startDelay)
 
+                // A `RECONNECT` leave that landed while this episode was running is the server
+                // saying it has already dropped the participant, so there is nothing left to
+                // resume onto. Read here rather than only at the start of the episode: the leave
+                // routinely arrives *during* an attempt, which is how the server answers a resume
+                // it cannot honour.
+                if (fullReconnectOnNext) {
+                    fullReconnectOnNext = false
+                    mayResume = false
+                }
+
+                // The server can turn resume off for this client in its ClientConfiguration.
+                // Checked each iteration so a setting that arrives on a reconnect response takes
+                // effect too.
+                if (mayResume && serverDisabledResume) {
+                    LKLog.d { "Server disabled resume, using full reconnect." }
+                    mayResume = false
+                }
+
+                // Past the server's window the participant is gone and a resume can only be
+                // rejected, so stop spending attempts on it.
+                if (mayResume && SystemClock.elapsedRealtime() - reconnectStartTime > RESUME_WINDOW_MS) {
+                    LKLog.d { "Resume window elapsed, switching to full reconnect." }
+                    mayResume = false
+                }
+
                 val isFullReconnect = when (reconnectType) {
-                    // full reconnect after first try.
-                    ReconnectType.DEFAULT -> retries != 0 || forceFullReconnect
+                    ReconnectType.DEFAULT -> !mayResume
                     ReconnectType.FORCE_SOFT_RECONNECT -> false
                     ReconnectType.FORCE_FULL_RECONNECT -> true
+                }
+
+                // A resume names a participant that only exists on the node its session was
+                // established on, so it has to go back to the same url. Failing over to another
+                // region belongs to a full reconnect, which brings up a new session and can be
+                // served anywhere. Mirrors client-sdk-js, where only restartConnection() takes a
+                // region url while resumeConnection() always reuses the connected one.
+                if (isFullReconnect && retries != 0) {
+                    try {
+                        url = regionUrlProvider?.getNextBestRegionUrl() ?: url
+                    } catch (e: Exception) {
+                        e.rethrowIfCancellationSignal()
+                        LKLog.d(e) { "Exception while getting next best region url while reconnecting." }
+                    }
                 }
 
                 var lastMessageSeq: Int? = null
@@ -705,6 +793,8 @@ internal constructor(
                             val rtcConfig = makeRTCConfig(Either.Right(reconnectResponse), connectOptions)
                             transport?.updateRTCConfig(rtcConfig)
                             lastMessageSeq = reconnectResponse.lastMessageSeq
+                            serverDisabledResume = reconnectResponse.clientConfiguration.resumeConnection ==
+                                LivekitModels.ClientConfigSetting.DISABLED
                         } else {
                             LKLog.w { "Did not receive reconnect response" }
                         }
@@ -712,7 +802,16 @@ internal constructor(
                     } catch (e: Exception) {
                         e.rethrowIfCancellationSignal()
                         LKLog.w(e) { "Error during reconnection." }
-                        // ws reconnect failed, retry.
+                        // The signal socket failed, which says nothing about the peer connections:
+                        // they are untouched, and unless the media transport failed too the server
+                        // has not started the timer that drops the participant. So leave
+                        // `mayResume` set and try to resume again -- the window check above is what
+                        // bounds it.
+                        //
+                        // This helps for failures that surface quickly: a refused connection while
+                        // a node drains, a DNS failure, a TLS error. A resume that hangs instead is
+                        // unaffected, because SIGNAL_CONNECT_TIMEOUT matches RESUME_WINDOW_MS, so
+                        // the window has already elapsed by the time it gives up.
                         continue
                     }
 
@@ -743,6 +842,17 @@ internal constructor(
                     break
                 }
 
+                // The socket can come back and then close again while ICE is recovering. Media
+                // connecting afterwards would otherwise finish this episode with no signalling at
+                // all, and the close that killed it found this job still running and returned.
+                // Recovering is a signal-level failure like any other, so the peer connections are
+                // still worth resuming onto -- leave `mayResume` alone and take another attempt.
+                // Mirrors the re-check client-sdk-js does before declaring a resume done.
+                if (!client.isConnected) {
+                    LKLog.w { "Signal connection severed during reconnect, retrying." }
+                    continue
+                }
+
                 val connected = transport?.isConnected(hasPublished) == true
                 if ((connectionState == ConnectionState.CONNECTED || connectionState == ConnectionState.RESUMING) && connected
                 ) {
@@ -768,6 +878,14 @@ internal constructor(
                     return@launch
                 }
 
+                // The signal side came back but the media transport did not. An ICE restart has
+                // already been tried on these peer connections and did not converge, so there is
+                // nothing a further resume could recover -- rebuild them instead.
+                if (!isFullReconnect) {
+                    LKLog.d { "Resume reached signal but not media, escalating to full reconnect." }
+                    mayResume = false
+                }
+
                 // Didn't manage to reconnect, check if should continue to next attempt.
                 val curReconnectTime = SystemClock.elapsedRealtime() - reconnectStartTime
                 if (curReconnectTime > MAX_RECONNECT_TIMEOUT) {
@@ -780,9 +898,17 @@ internal constructor(
         }
 
         reconnectingJob = job
-        job.invokeOnCompletion {
+        job.invokeOnCompletion { cause ->
             if (reconnectingJob == job) {
                 reconnectingJob = null
+            }
+            // A `RECONNECT` leave can land while this job is finishing its post-reconnect work.
+            // The socket close that follows finds the job still active and returns, so nothing
+            // else would pick the request up. Dispatch it here, once the job is clear -- any
+            // earlier and reconnect() would bail on the job that is making the call.
+            if (cause == null && fullReconnectOnNext && !isClosed) {
+                LKLog.d { "Full reconnect requested during recovery, dispatching." }
+                reconnect()
             }
         }
     }
@@ -822,18 +948,18 @@ internal constructor(
                 if (dataEncryptionEnabled && e2EEManager != null) {
                     val encryptedPacketPayload = dataPacket.asEncryptedPacketPayload()
                     if (encryptedPacketPayload != null) {
+                        // Never fall back to sending the packet unencrypted.
                         val encryptedData = e2EEManager.encrypt(encryptedPacketPayload.toByteArray())
-                        if (encryptedData != null) {
-                            dataPacket = with(dataPacket.toBuilder()) {
-                                encryptedPacket = with(LivekitModels.EncryptedPacket.newBuilder()) {
-                                    encryptedValue = ByteString.copyFrom(encryptedData.payload)
-                                    iv = ByteString.copyFrom(encryptedData.iv)
-                                    keyIndex = encryptedData.keyIndex
-                                    encryptionType = LivekitModels.Encryption.Type.GCM
-                                    build()
-                                }
+                            ?: return Result.failure(IllegalStateException("failed to encrypt data packet, is a key set for the current key index?"))
+                        dataPacket = with(dataPacket.toBuilder()) {
+                            encryptedPacket = with(LivekitModels.EncryptedPacket.newBuilder()) {
+                                encryptedValue = ByteString.copyFrom(encryptedData.payload)
+                                iv = ByteString.copyFrom(encryptedData.iv)
+                                keyIndex = encryptedData.keyIndex
+                                encryptionType = LivekitModels.Encryption.Type.GCM
                                 build()
                             }
+                            build()
                         }
                     }
                 }
@@ -874,6 +1000,7 @@ internal constructor(
                     // ByteBuffer just sent has been drained by DataChannel.send.
                     reliableMessageBuffer.queue(DataPacketItem(ByteBuffer.wrap(packetBytes), dataPacket.sequence))
                     reliableDataSequence++
+                    reliableMessageBuffer.trim(channel.bufferedAmount())
                 }
             } catch (e: Exception) {
                 e.rethrowIfCancellationSignal()
@@ -969,7 +1096,7 @@ internal constructor(
         }
 
         throw RoomException.ConnectException(
-            "could not establish publisher connection: publisher state: ${publisherObserver.connectionState}, channel state: ${channelManager.state}",
+            "could not establish publisher connection: publisher state: ${publisherObserver?.connectionState}, channel state: ${channelManager.state}",
         )
     }
 
@@ -1009,13 +1136,72 @@ internal constructor(
     }
 
     /**
-     * Creates the publisher `_data_track` channel and hands it to [dataTrackPublisherChannel].
+     * Closes the early publisher when one is still unadopted, and the publisher's data channels
+     * with it. The 404 fallback calls this so the legacy join starts from nothing, a join calls
+     * it for the publisher of an earlier join that ended before its response, and close and
+     * closeResources call it when tearing the connection down.
      */
-    private suspend fun createPublisherDataTrackChannel() {
+    private suspend fun closeEarlyPublisher() {
+        earlyPublisher?.close()
+        earlyPublisher = null
+        earlyPublisherObserver = null
+        reliableBufferedAmountJob?.cancel()
+        reliableBufferedAmountJob = null
+        reliableDataChannelManager?.dispose()
+        reliableDataChannelManager = null
+        reliableDataChannel = null
+        lossyDataChannelManager?.dispose()
+        lossyDataChannelManager = null
+        lossyDataChannel = null
+        dataTrackPublisherChannel.detach()
+    }
+
+    /**
+     * Creates the publisher's three data channels on [publisher]: reliable, lossy, and the
+     * `_data_track` channel handed to [dataTrackPublisherChannel]. They are created before the
+     * publisher's first offer, so that offer carries their `m=application` section.
+     */
+    private suspend fun createPublisherDataChannels(publisher: PeerConnectionTransport) {
+        val reliableInit = DataChannel.Init()
+        reliableInit.ordered = true
+        reliableDataChannel = publisher.withPeerConnection {
+            createDataChannel(
+                RELIABLE_DATA_CHANNEL_LABEL,
+                reliableInit,
+            ).also { dataChannel ->
+                val dataChannelManager = DataChannelManager(dataChannel, DataChannelObserver(dataChannel), rtcThreadToken)
+                reliableDataChannelManager = dataChannelManager
+                dataChannel.registerObserver(dataChannelManager)
+                reliableBufferedAmountJob?.cancel()
+                reliableBufferedAmountJob = coroutineScope.launch {
+                    dataChannelManager::bufferedAmount.flow.collect { bufferedAmount ->
+                        synchronized(reliableStateLock) {
+                            reliableMessageBuffer.trim(bufferedAmount)
+                        }
+                    }
+                }
+            }
+        }
+
+        coroutineContext.ensureActive()
+        val lossyInit = DataChannel.Init()
+        lossyInit.ordered = false
+        lossyInit.maxRetransmits = 0
+        lossyDataChannel = publisher.withPeerConnection {
+            createDataChannel(
+                LOSSY_DATA_CHANNEL_LABEL,
+                lossyInit,
+            ).also { dataChannel ->
+                lossyDataChannelManager = DataChannelManager(dataChannel, DataChannelObserver(dataChannel), rtcThreadToken)
+                dataChannel.registerObserver(lossyDataChannelManager)
+            }
+        }
+
+        coroutineContext.ensureActive()
         val dataTrackInit = DataChannel.Init()
         dataTrackInit.ordered = false
         dataTrackInit.maxRetransmits = 0
-        transport?.publisher?.withPeerConnection {
+        publisher.withPeerConnection {
             createDataChannel(
                 DATA_TRACK_DATA_CHANNEL_LABEL,
                 dataTrackInit,
@@ -1062,7 +1248,7 @@ internal constructor(
     }
 
     private fun makeRTCConfig(
-        serverResponse: Either<JoinResponse, ReconnectResponse>,
+        serverResponse: Either<JoinResponse, ReconnectResponse>?,
         connectOptions: ConnectOptions,
     ): RTCConfiguration {
         // Convert protobuf ice servers
@@ -1071,12 +1257,13 @@ internal constructor(
             val responseServers = when (serverResponse) {
                 is Either.Left -> serverResponse.value.iceServersList
                 is Either.Right -> serverResponse.value.iceServersList
+                null -> emptyList()
             }
             for (serverInfo in responseServers) {
                 servers.add(serverInfo.toWebrtc())
             }
 
-            if (servers.isEmpty()) {
+            if (servers.isEmpty() && serverResponse != null) {
                 servers.addAll(SignalClient.DEFAULT_ICE_SERVERS)
             }
             servers
@@ -1128,6 +1315,8 @@ internal constructor(
                     null
                 }
             }
+
+            null -> null
         }
         if (clientConfig != null) {
             if (clientConfig.forceRelay == LivekitModels.ClientConfigSetting.ENABLED) {
@@ -1206,6 +1395,22 @@ internal constructor(
         internal const val MAX_DATA_PACKET_SIZE = 64 * 1024 - 1 // 64 KB
         private const val MAX_RECONNECT_RETRIES = 30
         private const val MAX_RECONNECT_TIMEOUT = 60 * 1000
+
+        /**
+         * Maximum time from the start of a reconnect episode during which resume
+         * is attempted. After this window, all attempts use full reconnect.
+         *
+         * When media transport fails, the server typically removes the participant
+         * after roughly 20 seconds, including ICE timeouts. We use 10 seconds to
+         * account for differences in when the client and server detect the failure.
+         *
+         * A shorter window may unnecessarily rebuild a resumable session, while
+         * a longer window may result in a rejected resume attempt.
+         *
+         * Note: Signaling-only failures do not trigger server-side participant
+         * cleanup, so the participant may remain resumable beyond this window.
+         */
+        private const val RESUME_WINDOW_MS = 10 * 1000
         private const val MAX_ICE_CONNECT_TIMEOUT_MS = 20000
 
         private const val DATA_CHANNEL_LOW_THRESHOLD = 2 * 1024 * 1024 // 2 MB
@@ -1232,6 +1437,12 @@ internal constructor(
 
                 is Either.Right -> {
                     LKLog.e { "error setting remote description for answer: ${outcome.value} " }
+                    if (transport?.publisher?.hasPendingInitialOffer() == true) {
+                        // The offer sent with the join request could not be applied, so this
+                        // peer connection cannot be negotiated. Rejoin with a new one.
+                        fullReconnectOnNext = true
+                        reconnect()
+                    }
                 }
             }
         }
@@ -1401,6 +1612,8 @@ internal constructor(
     override fun onMediaSectionsRequirement(requirement: LivekitRtc.MediaSectionsRequirement) {
         coroutineScope.launch {
             transport?.handleMediaSectionsRequirement(requirement)
+            // The server asks for an offer this way, including when it needs no new section.
+            negotiatePublisher()
         }
     }
 
@@ -1635,6 +1848,13 @@ internal constructor(
      */
     internal fun getTrackSidForReceiver(receiver: RtpReceiver): String? {
         return transport?.trackIdForReceiver(receiver)
+    }
+
+    /**
+     * Records that the receiver [receiverId] receives on the media section [mid].
+     */
+    internal fun setReceiverMid(receiverId: String, mid: String) {
+        transport?.setReceiverMid(receiverId, mid)
     }
 
     fun createStatsGetter(receiver: RtpReceiver): RTCStatsGetter {
