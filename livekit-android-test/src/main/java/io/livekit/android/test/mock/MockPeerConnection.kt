@@ -61,6 +61,11 @@ class MockPeerConnection(
     var disposesTransceiversOnGet = false
 
     /**
+     * Called with each transceiver [addTransceiver] creates, before it's returned.
+     */
+    var onTransceiverAdded: ((RtpTransceiver) -> Unit)? = null
+
+    /**
      * When set, [setLocalDescription] fails with this error.
      */
     var localDescriptionError: String? = null
@@ -206,32 +211,30 @@ class MockPeerConnection(
     }
 
     override fun addTransceiver(track: MediaStreamTrack): RtpTransceiver {
-        val transceiver = MockRtpTransceiver.create(track, RtpTransceiver.RtpTransceiverInit())
-        transceivers.add(transceiver)
-        return transceiver
+        return added(MockRtpTransceiver.create(track, RtpTransceiver.RtpTransceiverInit()))
     }
 
     override fun addTransceiver(
         track: MediaStreamTrack,
         init: RtpTransceiver.RtpTransceiverInit?,
     ): RtpTransceiver {
-        val transceiver = MockRtpTransceiver.create(track, init ?: RtpTransceiver.RtpTransceiverInit())
-        transceivers.add(transceiver)
-        return transceiver
+        return added(MockRtpTransceiver.create(track, init ?: RtpTransceiver.RtpTransceiverInit()))
     }
 
     override fun addTransceiver(mediaType: MediaStreamTrack.MediaType): RtpTransceiver {
-        val transceiver = MockRtpTransceiver.create(mediaType, RtpTransceiver.RtpTransceiverInit())
-        transceivers.add(transceiver)
-        return transceiver
+        return added(MockRtpTransceiver.create(mediaType, RtpTransceiver.RtpTransceiverInit()))
     }
 
     override fun addTransceiver(
         mediaType: MediaStreamTrack.MediaType,
         init: RtpTransceiver.RtpTransceiverInit?,
     ): RtpTransceiver {
-        val transceiver = MockRtpTransceiver.create(mediaType, init ?: RtpTransceiver.RtpTransceiverInit())
+        return added(MockRtpTransceiver.create(mediaType, init ?: RtpTransceiver.RtpTransceiverInit()))
+    }
+
+    private fun added(transceiver: RtpTransceiver): RtpTransceiver {
         transceivers.add(transceiver)
+        onTransceiverAdded?.invoke(transceiver)
         return transceiver
     }
 

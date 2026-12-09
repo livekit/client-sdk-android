@@ -20,6 +20,7 @@ import android.Manifest
 import android.app.Application
 import io.livekit.android.e2ee.E2EEOptions
 import io.livekit.android.room.DefaultsManager
+import io.livekit.android.room.PeerConnectionTransport
 import io.livekit.android.room.participant.BackupVideoCodec
 import io.livekit.android.room.participant.VideoTrackPublishOptions
 import io.livekit.android.room.track.FrameMetadata
@@ -75,6 +76,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
 import java.util.concurrent.AbstractExecutorService
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import livekit.org.webrtc.FrameMetadata as RtcFrameMetadata
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -349,6 +351,93 @@ class FrameMetadataMockE2ETest : MockE2ETest() {
         assertEquals(2, transceivers.size)
         val transformer = sendTransformers().single()
         verifySingleInstall(transceivers.last().sender, transformer)
+    }
+
+    private enum class BackupCodecStep { AFTER_CREATE, AFTER_INSTALL, AFTER_ADD_TRACK_REQUEST }
+
+    /**
+     * Has the next backup codec act as if a full reconnect closed the publisher after [closeAfter]:
+     * from then on the publisher reports closed and the backup codec's sender throws, as a disposed
+     * one does.
+     *
+     * @return the backup codec's sender, once it's been created.
+     */
+    private fun closePublisherDuringBackupCodec(closeAfter: BackupCodecStep): () -> RtpSender {
+        val publisher = room.engine.transport!!.publisher
+        var backupSender: RtpSender? = null
+        getPublisherPeerConnection().onTransceiverAdded = { transceiver ->
+            val sender = transceiver.sender
+            backupSender = sender
+            val id = sender.id()
+            val parameters = sender.parameters
+            var disposed = false
+            fun close() {
+                disposed = true
+                // The state close() leaves, without the reconnect that a closed mock connection starts.
+                val isClosed = PeerConnectionTransport::class.java.getDeclaredField("isClosed").apply { isAccessible = true }
+                (isClosed.get(publisher) as AtomicBoolean).set(true)
+            }
+            fun checkNotDisposed() {
+                if (disposed) throw IllegalStateException("RtpSender has been disposed.")
+            }
+            Mockito.doAnswer {
+                checkNotDisposed()
+                if (closeAfter == BackupCodecStep.AFTER_INSTALL) close()
+                null
+            }.`when`(sender).setFrameTransformer(Mockito.any())
+            Mockito.doAnswer {
+                checkNotDisposed()
+                if (closeAfter == BackupCodecStep.AFTER_ADD_TRACK_REQUEST) close()
+                id
+            }.`when`(sender).id()
+            Mockito.doAnswer {
+                checkNotDisposed()
+                parameters
+            }.`when`(sender).parameters
+            if (closeAfter == BackupCodecStep.AFTER_CREATE) close()
+        }
+        return { backupSender!! }
+    }
+
+    /** The backup codec's add track request is the one that names the existing track's sid. */
+    private fun sentBackupCodecRequests() = sentAddTrackRequests().filter { it.sid.isNotEmpty() }
+
+    // In these tests the backup codec's coroutine runs inline, so an exception from a disposed
+    // sender that it doesn't handle fails the test.
+
+    @Test
+    fun backupCodecIsAbandonedWhenThePublisherClosesBeforeItsInstall() = runTest {
+        connect()
+        publishVp9WithBackup(createLocalTrack())
+        val backupSender = closePublisherDuringBackupCodec(BackupCodecStep.AFTER_CREATE)
+
+        requestBackupCodec()
+
+        Mockito.verify(backupSender(), Mockito.never()).setFrameTransformer(Mockito.any())
+        assertTrue(sentBackupCodecRequests().isEmpty())
+    }
+
+    @Test
+    fun backupCodecIsAbandonedWhenThePublisherClosesAfterItsInstall() = runTest {
+        connect()
+        publishVp9WithBackup(createLocalTrack())
+        val backupSender = closePublisherDuringBackupCodec(BackupCodecStep.AFTER_INSTALL)
+
+        requestBackupCodec()
+
+        Mockito.verify(backupSender()).setFrameTransformer(Mockito.any())
+        assertTrue(sentBackupCodecRequests().isEmpty())
+    }
+
+    @Test
+    fun backupCodecIsAbandonedWhenThePublisherClosesDuringNegotiation() = runTest {
+        connect()
+        publishVp9WithBackup(createLocalTrack())
+        val backupSender = closePublisherDuringBackupCodec(BackupCodecStep.AFTER_ADD_TRACK_REQUEST)
+
+        requestBackupCodec()
+
+        Mockito.verify(backupSender(), Mockito.never()).setParameters(Mockito.any())
     }
 
     private fun grantCamera() {
