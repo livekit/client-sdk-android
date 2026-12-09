@@ -33,6 +33,7 @@ import io.livekit.android.events.ParticipantEvent
 import io.livekit.android.room.ClientProtocolVersion
 import io.livekit.android.room.ConnectionState
 import io.livekit.android.room.DefaultsManager
+import io.livekit.android.room.PeerConnectionTransport
 import io.livekit.android.room.RTCEngine
 import io.livekit.android.room.Room
 import io.livekit.android.room.SenderTransceiverHandle
@@ -44,11 +45,13 @@ import io.livekit.android.room.datatrack.DataTrackSchemaException
 import io.livekit.android.room.datatrack.DataTrackSchemaId
 import io.livekit.android.room.datatrack.LocalDataTrack
 import io.livekit.android.room.datatrack.OutgoingDataTrackManager
+import io.livekit.android.room.framemetadata.FrameMetadataManager
 import io.livekit.android.room.isSVCCodec
 import io.livekit.android.room.rpc.RpcClientManager
 import io.livekit.android.room.rpc.RpcManager
 import io.livekit.android.room.rpc.RpcServerManager
 import io.livekit.android.room.track.DataPublishReliability
+import io.livekit.android.room.track.FrameMetadataPublishOptions
 import io.livekit.android.room.track.LocalAudioTrack
 import io.livekit.android.room.track.LocalAudioTrackOptions
 import io.livekit.android.room.track.LocalScreencastVideoTrack
@@ -63,6 +66,7 @@ import io.livekit.android.room.track.VideoCodec
 import io.livekit.android.room.track.VideoEncoding
 import io.livekit.android.room.track.VideoPreset
 import io.livekit.android.room.track.screencapture.ScreenCaptureParams
+import io.livekit.android.room.track.toPacketTrailerFeatures
 import io.livekit.android.room.util.EncodingUtils
 import io.livekit.android.rpc.RpcError
 import io.livekit.android.util.LKLog
@@ -127,6 +131,7 @@ internal constructor(
     private val outgoingDataTrackManager: OutgoingDataTrackManager,
     private val rpcClientManager: RpcClientManager,
     private val rpcServerManager: RpcServerManager,
+    private val frameMetadataManager: FrameMetadataManager,
 ) : Participant(Sid(""), null, coroutineDispatcher),
     OutgoingDataStreamManager by outgoingDataStreamManager,
     RpcManager {
@@ -622,6 +627,7 @@ internal constructor(
                             },
                         )
                     }
+                    options.frameMetadata?.let { addAllPacketTrailerFeatures(it.toPacketTrailerFeatures()) }
                 },
                 encodings = encodings,
                 publishListener = publishListener,
@@ -856,6 +862,11 @@ internal constructor(
                     participant = this,
                     options = options,
                 )
+                if (track is LocalVideoTrack) {
+                    // Before the publication is visible, so a backup codec sender created after it
+                    // finds the transformer.
+                    frameMetadataManager.addPublishedTrack(track, (options as? VideoTrackPublishOptions)?.frameMetadata)
+                }
                 addTrackPublication(publication)
                 LKLog.v { "add track publication $publication" }
 
@@ -1437,65 +1448,116 @@ internal constructor(
         )
 
         scope.launch {
-            val transceiver = engine.createSenderTransceiver(track.rtcTrack, transceiverInit)?.transceiver
-            if (transceiver == null) {
+            val handle = engine.createSenderTransceiver(track.rtcTrack, transceiverInit)
+            if (handle == null) {
                 LKLog.w { "couldn't create new transceiver! $codec" }
                 return@launch
             }
+            val publisher = handle.publisher
+            val transceiver = handle.transceiver
             simulcastTrack.transceiver = transceiver
-            val trackRequest = AddTrackRequest.newBuilder().apply {
-                sid = existingPublication.sid
-                muted = !track.enabled
-                source = existingPublication.source.toProto()
-                addSimulcastCodecs(
-                    with(SimulcastCodec.newBuilder()) {
-                        this@with.codec = codec.codecName
-                        this@with.cid = transceiver.sender.id()
-                        build()
-                    },
-                )
-                addAllLayers(
-                    EncodingUtils.videoLayersFromEncodings(
-                        track.dimensions.width,
-                        track.dimensions.height,
-                        newEncodings,
-                        isSVCCodec(codec.codecName),
-                    ),
-                )
+            if (!installBackupCodecTransformer(track, handle)) {
+                LKLog.i { "Publisher closed before the $codec backup codec was set up; the reconnect republishes the track." }
+                return@launch
             }
-            val negotiateJob = launch {
-                transceiver.sortVideoCodecPreferences(newOptions.videoCodec, capabilitiesGetter)
-                simulcastTrack.sender = transceiver.sender
-
-                // The backup codec has its own sender, so it needs the same degradation
-                // preference as the primary applied explicitly. Resolve the source the same
-                // way the primary publish did, rather than reading it back off the
-                // publication, so the two encoders can't disagree.
-                transceiver.applyDegradationPreference(
-                    newOptions.degradationPreference,
-                    resolveVideoTrackSource(track, newOptions),
-                )
-
-                engine.negotiatePublisher()
-            }
-            val publishJob = async {
-                engine.addTrack(
-                    cid = simulcastTrack.rtcTrack.id(),
-                    name = existingPublication.name,
-                    kind = existingPublication.kind.toProto(),
-                    stream = options.stream,
-                    builder = trackRequest,
-                )
-            }
-            negotiateJob.join()
+            // The connection can still close while the rest runs. Its senders are then disposed and
+            // throw, so the backup codec is abandoned instead of failing this coroutine.
             try {
-                val trackInfo = publishJob.await()
-                LKLog.d { "published $codec for track ${track.sid}, $trackInfo" }
-            } catch (e: Exception) {
-                e.rethrowIfCancellationSignal()
-                LKLog.w(e) { "exception when publishing $codec for track ${track.sid}" }
+                val trackRequest = AddTrackRequest.newBuilder().apply {
+                    sid = existingPublication.sid
+                    muted = !track.enabled
+                    source = existingPublication.source.toProto()
+                    addSimulcastCodecs(
+                        with(SimulcastCodec.newBuilder()) {
+                            this@with.codec = codec.codecName
+                            this@with.cid = transceiver.sender.id()
+                            build()
+                        },
+                    )
+                    addAllLayers(
+                        EncodingUtils.videoLayersFromEncodings(
+                            track.dimensions.width,
+                            track.dimensions.height,
+                            newEncodings,
+                            isSVCCodec(codec.codecName),
+                        ),
+                    )
+                }
+                val negotiateJob = launch {
+                    // A child's exception would fail this coroutine rather than reach the outer
+                    // catch, so it's caught here too.
+                    try {
+                        transceiver.sortVideoCodecPreferences(newOptions.videoCodec, capabilitiesGetter)
+                        simulcastTrack.sender = transceiver.sender
+
+                        // The backup codec has its own sender, so it needs the same degradation
+                        // preference as the primary applied explicitly. Resolve the source the same
+                        // way the primary publish did, rather than reading it back off the
+                        // publication, so the two encoders can't disagree.
+                        transceiver.applyDegradationPreference(
+                            newOptions.degradationPreference,
+                            resolveVideoTrackSource(track, newOptions),
+                        )
+
+                        engine.negotiatePublisher()
+                    } catch (e: IllegalStateException) {
+                        abandonBackupCodecIfClosed(e, publisher, codec)
+                    }
+                }
+                val publishJob = async {
+                    engine.addTrack(
+                        cid = simulcastTrack.rtcTrack.id(),
+                        name = existingPublication.name,
+                        kind = existingPublication.kind.toProto(),
+                        stream = options.stream,
+                        builder = trackRequest,
+                    )
+                }
+                negotiateJob.join()
+                try {
+                    val trackInfo = publishJob.await()
+                    LKLog.d { "published $codec for track ${track.sid}, $trackInfo" }
+                } catch (e: Exception) {
+                    e.rethrowIfCancellationSignal()
+                    LKLog.w(e) { "exception when publishing $codec for track ${track.sid}" }
+                }
+            } catch (e: IllegalStateException) {
+                abandonBackupCodecIfClosed(e, publisher, codec)
             }
         }
+    }
+
+    /**
+     * Installs [track]'s frame metadata transformer, if it has one, on a backup codec's sender.
+     *
+     * The backup codec sender shares the primary's metadata transformer: the source and the frames
+     * are the same. No send stream exists yet, so this doesn't recreate one. It's installed on the
+     * publisher's connection, which skips it if a full reconnect closed the connection and disposed
+     * the sender in the meantime, and under the track's lock so an unpublish can't dispose the
+     * transformer in the meantime.
+     *
+     * @return false if the publisher's connection was closed.
+     */
+    private suspend fun installBackupCodecTransformer(track: LocalVideoTrack, handle: SenderTransceiverHandle): Boolean {
+        return handle.publisher.withPeerConnection {
+            track.withFrameMetadataTransformer { transformer ->
+                transformer?.let { handle.transceiver.sender.setFrameTransformer(it) }
+            }
+            true
+        } ?: false
+    }
+
+    /**
+     * Abandons a backup codec publish that hit a disposed sender because a full reconnect closed
+     * [publisher]; the reconnect republishes the track. Rethrows anything else.
+     */
+    private fun abandonBackupCodecIfClosed(e: IllegalStateException, publisher: PeerConnectionTransport, codec: VideoCodec) {
+        // Coroutine cancellation is also an IllegalStateException, so it has to pass through.
+        e.rethrowIfCancellationSignal()
+        if (!publisher.isClosed()) {
+            throw e
+        }
+        LKLog.i(e) { "Publisher closed while adding the $codec backup codec; the reconnect republishes the track." }
     }
 
     internal fun handleLocalTrackUnpublished(unpublishedResponse: LivekitRtc.TrackUnpublishedResponse) {
@@ -1737,6 +1799,13 @@ abstract class BaseVideoTrackPublishOptions {
      * When set to null, it defaults to H180 and H360.
      */
     abstract val simulcastLayers: List<VideoPreset>?
+
+    /**
+     * Frame metadata to send with each frame, such as a capture timestamp and a frame ID.
+     * Off when null. See [FrameMetadataPublishOptions].
+     */
+    open val frameMetadata: FrameMetadataPublishOptions?
+        get() = null
 }
 
 // Remember when adding any defaults to add it in the copy constructor of VideoTrackPublishOptions.
@@ -1748,6 +1817,7 @@ data class VideoTrackPublishDefaults(
     override val backupCodec: BackupVideoCodec? = null,
     override val degradationPreference: RtpParameters.DegradationPreference? = null,
     override val simulcastLayers: List<VideoPreset>? = null,
+    override val frameMetadata: FrameMetadataPublishOptions? = null,
 ) : BaseVideoTrackPublishOptions()
 
 data class VideoTrackPublishOptions(
@@ -1761,6 +1831,7 @@ data class VideoTrackPublishOptions(
     override val stream: String? = null,
     override val degradationPreference: RtpParameters.DegradationPreference? = null,
     override val simulcastLayers: List<VideoPreset>? = null,
+    override val frameMetadata: FrameMetadataPublishOptions? = null,
 ) : BaseVideoTrackPublishOptions(), TrackPublishOptions {
     constructor(
         name: String? = null,
@@ -1778,6 +1849,7 @@ data class VideoTrackPublishOptions(
         stream = stream,
         degradationPreference = base.degradationPreference,
         simulcastLayers = base.simulcastLayers,
+        frameMetadata = base.frameMetadata,
     )
 
     fun createBackupOptions(): VideoTrackPublishOptions? {
