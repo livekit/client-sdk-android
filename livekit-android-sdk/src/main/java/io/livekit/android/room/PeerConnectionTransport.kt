@@ -441,7 +441,7 @@ constructor(
                 "${if (remote) "remote" else "local"} description, " +
                 "${mungedSdp.type} type failed, falling back to unmodified."
         }
-        LKLog.w { "error: $mungedErrorMessage" }
+        LKLog.w(null, telemetryMessage = "Setting a munged description failed, falling back to the unmodified one") { "error: $mungedErrorMessage" }
 
         val result = launchRTCIfNotClosed {
             if (remote) {
@@ -464,7 +464,7 @@ constructor(
                     "${if (remote) "remote" else "local"} description, " +
                     "${sdp.type} type failed!"
             }
-            LKLog.w { "error: $errorMessage" }
+            LKLog.w(null, telemetryMessage = "Setting a description failed") { "error: $errorMessage" }
         }
         return sdp
     }

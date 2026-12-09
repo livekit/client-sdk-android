@@ -319,7 +319,7 @@ constructor(
             }
 
             override fun onCameraSwitchError(errorDescription: String?) {
-                LKLog.w { "switching camera failed: $errorDescription" }
+                LKLog.w(null, telemetryMessage = "Switching camera failed") { "switching camera failed: $errorDescription" }
             }
         }
         if (targetDevice == null) {

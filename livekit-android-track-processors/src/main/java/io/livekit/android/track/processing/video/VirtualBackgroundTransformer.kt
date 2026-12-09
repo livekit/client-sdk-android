@@ -1,5 +1,5 @@
 /*
- * Copyright 2025 LiveKit, Inc.
+ * Copyright 2025-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -91,7 +91,17 @@ class VirtualBackgroundTransformer(
     var initialized = false
 
     fun initialize() {
-        LKLog.e { "initialize shaders" }
+        LKLog.d { "initialize shaders" }
+        try {
+            initializeShaders()
+        } catch (e: RuntimeException) {
+            LKLog.e(e) { "Failed to initialize the virtual background shaders" }
+            throw e
+        }
+        initialized = true
+    }
+
+    private fun initializeShaders() {
         compositeShader = createCompsiteShader()
         blurShader = createBlurShader()
         boxBlurShader = createBoxBlurShader()
@@ -110,7 +120,6 @@ class VirtualBackgroundTransformer(
         finalMaskFrameBuffers = listOf(GlTextureFrameBuffer(GLES20.GL_RGBA), GlTextureFrameBuffer(GLES20.GL_RGBA))
 
         GlUtil.checkNoGLES2Error("VirtualBackgroundTransformer.initialize")
-        initialized = true
     }
 
     override fun drawOes(
@@ -123,7 +132,6 @@ class VirtualBackgroundTransformer(
         viewportWidth: Int,
         viewportHeight: Int,
     ) {
-        LKLog.e { "drawOes" }
         if (!initialized) {
             initialize()
         }

@@ -31,6 +31,8 @@ import io.livekit.android.room.datastream.outgoing.StreamDestination
 import io.livekit.android.room.datastream.outgoing.TextStreamSender
 import io.livekit.android.room.participant.Participant
 import io.livekit.android.util.LKLog
+import io.livekit.android.util.LoggingLevel
+import io.livekit.android.util.Repeats
 import io.livekit.android.util.UniffiNativeLibrary
 import io.livekit.android.util.rethrowIfCancellationSignal
 import kotlinx.coroutines.CancellationException
@@ -151,6 +153,9 @@ internal constructor(
 
     private val textStreamHandlers = Collections.synchronizedMap(mutableMapOf<String, TextStreamHandler>())
     private val byteStreamHandlers = Collections.synchronizedMap(mutableMapOf<String, ByteStreamHandler>())
+
+    /** Once per stream, so per transcription segment for an app without that handler: bounded. */
+    private val unhandledStreams = Repeats()
 
     private val ffiLock = Any()
     private var outgoing: FfiOutgoingDataStreamManager? = null
@@ -309,7 +314,7 @@ internal constructor(
                 block(manager)
             } catch (e: Exception) {
                 e.rethrowIfCancellationSignal()
-                LKLog.w(e) { "Failed to $action." }
+                LKLog.w(e, telemetryMessage = "A data stream operation failed") { "Failed to $action." }
             }
             return true
         }
@@ -482,7 +487,8 @@ internal constructor(
                 throw e
             } catch (e: Exception) {
                 LKLog.w(e) { "Failed to send data stream packets." }
-                throw FfiPacketDeliveryException.Failed(e.message ?: "Unable to deliver data stream packets.")
+                // The core logs this reason: the type only, never the exception's (app or network) text.
+                throw FfiPacketDeliveryException.Failed("Unable to deliver data stream packets: ${e.javaClass.simpleName}")
             }
         }
     }
@@ -507,7 +513,7 @@ internal constructor(
             val info = ffiInfo.toSdk(ffiInfo.encryptionType.toSdk())
             val handler = textStreamHandlers[info.topic]
             if (handler == null) {
-                LKLog.w {
+                unhandledStreams.log(LoggingLevel.WARN, telemetryMessage = "Received a text stream with no handler for its topic") {
                     "Received text stream for topic \"${info.topic}\", but no handler was found. Ignoring. " +
                         "(stream ${info.id} from $identity)"
                 }
@@ -527,7 +533,7 @@ internal constructor(
             val info = ffiInfo.toSdk(ffiInfo.encryptionType.toSdk())
             val handler = byteStreamHandlers[info.topic]
             if (handler == null) {
-                LKLog.w {
+                unhandledStreams.log(LoggingLevel.WARN, telemetryMessage = "Received a byte stream with no handler for its topic") {
                     "Received byte stream for topic \"${info.topic}\", but no handler was found. Ignoring. " +
                         "(stream ${info.id} from $identity)"
                 }
@@ -584,7 +590,8 @@ internal constructor(
             try {
                 block()
             } catch (e: Exception) {
-                LKLog.e(e) { "Unhandled exception when invoking stream handler!" }
+                // The handler and its exception are the app's: telemetry gets a fixed message.
+                LKLog.e(e, telemetryMessage = "Stream handler failed") { "Unhandled exception when invoking stream handler!" }
             }
         }
     }

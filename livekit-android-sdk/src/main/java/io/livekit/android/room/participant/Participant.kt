@@ -463,7 +463,7 @@ open class Participant(
         try {
             agentAttributes = AgentAttributes.fromStringMap(info.attributesMap)
         } catch (e: Exception) {
-            LKLog.w(e) { "Failed to parse agent attributes for participant ${info.identity}" }
+            LKLog.w(e, telemetryMessage = "Failed to parse agent attributes") { "Failed to parse agent attributes for participant ${info.identity}" }
         }
         state = State.fromProto(info.state)
         clientProtocol = info.clientProtocol

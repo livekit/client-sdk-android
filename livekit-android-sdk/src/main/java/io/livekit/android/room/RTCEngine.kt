@@ -49,6 +49,8 @@ import io.livekit.android.util.CloseableCoroutineScope
 import io.livekit.android.util.Either
 import io.livekit.android.util.FlowObservable
 import io.livekit.android.util.LKLog
+import io.livekit.android.util.LoggingLevel
+import io.livekit.android.util.Repeats
 import io.livekit.android.util.TTLMap
 import io.livekit.android.util.flow
 import io.livekit.android.util.flowDelegate
@@ -1519,7 +1521,7 @@ internal constructor(
                 }
 
                 is Either.Right -> {
-                    LKLog.e { "error setting remote description for answer: ${outcome.value} " }
+                    LKLog.e(null, telemetryMessage = "Error setting the remote description for an answer") { "error setting remote description for answer: ${outcome.value} " }
                     if (transport?.publisher?.hasPendingInitialOffer() == true) {
                         // The offer sent with the join request could not be applied, so this
                         // peer connection cannot be negotiated. Rejoin with a new one.
@@ -1536,7 +1538,7 @@ internal constructor(
         coroutineScope.launch {
             val answer = transport?.answerServerOffer(sessionDescription, offerId).nullSafe()
             if (answer.isRight()) {
-                LKLog.e { "Failed to process server offer, ${answer.value}" }
+                LKLog.e(null, telemetryMessage = "Failed to process a server offer") { "Failed to process server offer, ${answer.value}" }
                 return@launch
             }
             if (isClosed) {
@@ -1549,7 +1551,11 @@ internal constructor(
     override fun onTrickle(candidate: IceCandidate, target: LivekitRtc.SignalTarget) {
         LKLog.v { "received ice candidate from peer: $candidate, $target" }
         if (transport?.addIceCandidate(candidate, target) != true) {
-            LKLog.w { "received candidate for $target when we don't have one. ignoring." }
+            if (isClosed) {
+                LKLog.d { "received candidate for $target after close. ignoring." } // teardown race
+            } else {
+                LKLog.w { "received candidate for $target when we don't have one. ignoring." }
+            }
         }
     }
 
@@ -2160,6 +2166,9 @@ internal fun LivekitModels.DataPacket.asEncryptedPacketPayload(): LivekitModels.
     }
 }
 
+/** Every packet while decryption fails: bounded, see [Repeats]. ponytail: process-wide count, per Room if one Room's failures hide another's */
+private val nonValidPayloads = Repeats()
+
 internal fun LivekitModels.DataPacket.Builder.setFromEncryptedPayload(payload: LivekitModels.EncryptedPacketPayload) {
     when (payload.valueCase) {
         LivekitModels.EncryptedPacketPayload.ValueCase.USER -> {
@@ -2196,7 +2205,7 @@ internal fun LivekitModels.DataPacket.Builder.setFromEncryptedPayload(payload: L
 
         LivekitModels.EncryptedPacketPayload.ValueCase.VALUE_NOT_SET -> {
             // decryption likely failed
-            LKLog.w { "Attempting to set from non-valid payload" }
+            nonValidPayloads.log(LoggingLevel.WARN) { "Attempting to set from non-valid payload" }
         }
     }
 }

@@ -175,7 +175,7 @@ constructor(
                 }
 
                 else -> {
-                    LKLog.w { "Unsupported audio format: $audioFormat" }
+                    unsupportedFormat(audioFormat)
                 }
             }
         }
@@ -237,7 +237,8 @@ constructor(
                 .setAudioPlaybackCaptureConfig(audioCaptureConfig)
                 .build()
         } catch (e: Exception) {
-            LKLog.e(e) { "Failed to create AudioRecord for screen share audio capture:" }
+            // The app's configurator runs in here: its exception, class name included, stays in the app's logger.
+            LKLog.e(e, telemetryMessage = "Failed to create AudioRecord for screen share audio capture") { "Failed to create AudioRecord for screen share audio capture:" }
             return false
         }
 
@@ -299,14 +300,18 @@ constructor(
             val screenShareTrack = track as? LocalVideoTrack
 
             if (screenShareTrack == null) {
-                LKLog.e { "Tried to create screen audio capturer but passed track is not a video track: $track" }
+                LKLog.e(null, telemetryMessage = "Tried to create screen audio capturer but passed track is not a video track") {
+                    "Tried to create screen audio capturer but passed track is not a video track: $track"
+                }
                 return null
             }
 
             val capturer = screenShareTrack.capturer as? ScreenCapturerAndroid
 
             if (capturer == null) {
-                LKLog.e { "Tried to create screen audio capturer but passed track does not contain a screen capturer: ${screenShareTrack.capturer}" }
+                LKLog.e(null, telemetryMessage = "Tried to create screen audio capturer but passed track does not contain a screen capturer") {
+                    "Tried to create screen audio capturer but passed track does not contain a screen capturer: ${screenShareTrack.capturer}"
+                }
                 return null
             }
             val mediaProjection = capturer.mediaProjection

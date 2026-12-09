@@ -24,6 +24,7 @@ import io.livekit.android.util.LoggingLevel.OFF
 import io.livekit.android.util.LoggingLevel.VERBOSE
 import io.livekit.android.util.LoggingLevel.WARN
 import io.livekit.android.util.LoggingLevel.WTF
+import java.util.concurrent.atomic.AtomicLong
 
 /*
 Copyright 2017-2018 AJ Alt
@@ -142,3 +143,24 @@ class LKLog {
     }
 }
 
+/**
+ * A failure that can repeat at a high rate (once per audio buffer, per data packet): its 1st, 2nd,
+ * 4th, 8th… occurrence keeps its level and says how many so far, the others log at debug. The
+ * first failure and its count stay visible at their level, in at most log2(n) records.
+ */
+internal class Repeats {
+    private val count = AtomicLong()
+
+    /** This occurrence's count when it keeps its level, else null. */
+    fun keep(): Long? = count.incrementAndGet().takeIf { it and (it - 1) == 0L }
+
+    /** [message] at [level] when [keep] says so, else at debug; telemetry gets [telemetryMessage] when set, see [LKLog.w]. */
+    inline fun log(level: LoggingLevel, telemetryMessage: String? = null, crossinline message: () -> String) {
+        val n = keep()
+        when {
+            n == null -> LKLog.log(LoggingLevel.DEBUG) { message() }
+            telemetryMessage == null -> LKLog.log(level) { "${message()} (occurrence $n)" }
+            else -> LKLog.log(level, null, "$telemetryMessage (occurrence $n)") { "${message()} (occurrence $n)" }
+        }
+    }
+}

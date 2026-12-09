@@ -1,5 +1,5 @@
 /*
- * Copyright 2024-2025 LiveKit, Inc.
+ * Copyright 2024-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -43,6 +43,7 @@ import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
+import io.livekit.android.util.LKLog
 import livekit.org.webrtc.CameraEnumerationAndroid.CaptureFormat
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
@@ -175,8 +176,8 @@ internal constructor(
                     }
                     .build()
 
-                try {
-                    ContextCompat.getMainExecutor(context).execute {
+                ContextCompat.getMainExecutor(context).execute {
+                    try {
                         // Preview
                         val preview = Preview.Builder()
                             .setResolutionSelector(
@@ -209,9 +210,10 @@ internal constructor(
                         cameraThreadHandler.post {
                             sessionCallback.onDone(this@CameraXSession)
                         }
+                    } catch (e: Exception) {
+                        // Binding runs on the main thread; the session reports from its camera thread.
+                        cameraThreadHandler.post { failToOpen(e) }
                     }
-                } catch (e: Exception) {
-                    reportError("Failed to open camera: $e")
                 }
             },
             helperExecutor,
@@ -271,6 +273,16 @@ internal constructor(
                 Logging.d(TAG, "Stop done")
             }
         }
+    }
+
+    /**
+     * Binding the camera threw: the app's logger gets the exception, the session's callbacks its
+     * full text. WebRTC's log bridge exports neither, only where it was logged. A session stopped
+     * meanwhile already cleaned up and has nobody left to tell.
+     */
+    private fun failToOpen(e: Exception) {
+        LKLog.e(e) { "Failed to open camera" }
+        if (state != SessionState.STOPPED) reportError("Failed to open camera: $e")
     }
 
     private fun reportError(error: String) {

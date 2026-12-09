@@ -425,9 +425,10 @@ constructor(
         joinContinuation = null
 
         if (reason != null) {
-            LKLog.e(t) { "websocket failure: $reason" }
+            LKLog.e(t, telemetryMessage = "Websocket failure") { "websocket failure: $reason" }
         } else {
-            LKLog.e(t) { "websocket failure: $response" }
+            // Not the response itself: its URL carries the join request, SDP included.
+            LKLog.e(t, telemetryMessage = "Websocket failure") { "websocket failure: ${response?.code} ${response?.message}" }
         }
 
         if (joinCont != null) {
@@ -803,14 +804,15 @@ constructor(
     private fun sendRequestImpl(request: LivekitRtc.SignalRequest) {
         LKLog.v { "sending request: $request" }
         if (!isConnected || currentWs == null) {
-            LKLog.w { "not connected, could not send request $request" }
+            // The request can carry SDP, ICE candidates and app metadata: its detail stays local.
+            LKLog.w(null, telemetryMessage = "Not connected, could not send a signal request") { "not connected, could not send request $request" }
             return
         }
         val message = request.toByteArray().toByteString()
         val sent = currentWs?.send(message) ?: false
 
         if (!sent) {
-            LKLog.e { "error sending request: $request" }
+            LKLog.e(null, telemetryMessage = "Error sending a signal request") { "error sending request: $request" }
         }
     }
 
@@ -881,7 +883,7 @@ constructor(
                     shouldProcessMessage = true
                 }
             } else {
-                LKLog.e { "Received response while not connected. $response" }
+                LKLog.e(null, telemetryMessage = "Received a signal response while not connected") { "Received response while not connected. $response" }
             }
             if (!shouldProcessMessage) {
                 return

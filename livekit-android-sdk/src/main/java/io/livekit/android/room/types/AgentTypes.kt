@@ -17,7 +17,8 @@
 package io.livekit.android.room.types
 
 import androidx.annotation.Keep
-import io.livekit.android.util.LKLog
+import io.livekit.android.util.LoggingLevel
+import io.livekit.android.util.Repeats
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -64,7 +65,7 @@ enum class AgentInput(val value: String) {
             "text" -> Text
             "video" -> Video
             else -> {
-                LKLog.e { "Unknown agent input value: $value" }
+                unknownValues.log(LoggingLevel.ERROR, telemetryMessage = "Unknown agent input value") { "Unknown agent input value: $value" }
                 Unknown
             }
         }
@@ -103,7 +104,7 @@ enum class AgentOutput(val value: String) {
             "audio" -> Audio
             "transcription" -> Transcription
             else -> {
-                LKLog.e { "Unknown agent output value: $value" }
+                unknownValues.log(LoggingLevel.ERROR, telemetryMessage = "Unknown agent output value") { "Unknown agent output value: $value" }
                 Unknown
             }
         }
@@ -155,7 +156,7 @@ enum class AgentSdkState(val value: String) {
             "speaking" -> Speaking
             "thinking" -> Thinking
             else -> {
-                LKLog.e { "Unknown agent sdk state value: $value" }
+                unknownValues.log(LoggingLevel.ERROR, telemetryMessage = "Unknown agent sdk state value") { "Unknown agent sdk state value: $value" }
                 Unknown
             }
         }
@@ -201,3 +202,6 @@ data class TranscriptionAttributes(
     @SerialName("lk.transcription_final")
     val lkTranscriptionFinal: Boolean? = null,
 )
+
+/** A newer agent SDK's values arrive with every state change: bounded, see [Repeats]. */
+private val unknownValues = Repeats()

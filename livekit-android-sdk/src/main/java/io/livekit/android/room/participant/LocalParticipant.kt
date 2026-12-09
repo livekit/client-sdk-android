@@ -761,6 +761,7 @@ internal constructor(
         val cid = try {
             track.rtcTrack.id()
         } catch (e: Exception) {
+            LKLog.e(e, telemetryMessage = "Failed to get the track id to publish: ${e.errorType()}") { "Failed to get track id" }
             onPublishFailure(TrackException.PublishException("Failed to get track id", e))
             return null
         }
@@ -1635,7 +1636,9 @@ internal constructor(
         val pub = trackPublications[unpublishedResponse.trackSid]
         val track = pub?.track
         if (track == null) {
-            LKLog.w { "Received unpublished track response for unknown or non-published track: ${unpublishedResponse.trackSid}" }
+            LKLog.w(null, telemetryMessage = "Received an unpublished track response for an unknown or non-published track") {
+                "Received unpublished track response for unknown or non-published track: ${unpublishedResponse.trackSid}"
+            }
             return
         }
 

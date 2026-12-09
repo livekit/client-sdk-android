@@ -275,7 +275,7 @@ class RpcClientManager @Inject constructor(
         // pending request.)
         val pending = pendingResponses[requestId]
         if (pending != null && pending.participantIdentity != fromIdentity) {
-            LKLog.w {
+            LKLog.w(null, telemetryMessage = "RPC response stream arrived from an unexpected sender") {
                 "RPC response stream for $requestId arrived from unexpected sender " +
                     "${fromIdentity.value}, expected ${pending.participantIdentity.value}. Ignoring."
             }
@@ -285,7 +285,7 @@ class RpcClientManager @Inject constructor(
         val payload = try {
             receiver.readAll().joinToString(separator = "")
         } catch (e: Throwable) {
-            LKLog.w(e) { "Error reading RPC response payload for $requestId" }
+            LKLog.w(e, telemetryMessage = "Error reading an RPC response payload") { "Error reading RPC response payload for $requestId" }
             handleIncomingRpcResponseFailure(
                 requestId,
                 RpcError.BuiltinRpcError.APPLICATION_ERROR.create(

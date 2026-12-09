@@ -59,7 +59,7 @@ fun MediaDescription.getRtps(): List<Pair<AttributeField, SdpRtp>> {
         .mapNotNull {
             val rtp = tryParseRtp(it.value)
             if (rtp == null) {
-                LKLog.w { "could not parse rtpmap: ${it.encode()}" }
+                LKLog.w(null, telemetryMessage = "Could not parse an SDP rtpmap attribute") { "could not parse rtpmap: ${it.encode()}" }
                 return@mapNotNull null
             }
             it to rtp
@@ -111,7 +111,7 @@ fun MediaDescription.getFmtps(): List<Pair<AttributeField, SdpFmtp>> {
         .mapNotNull {
             val fmtp = tryParseFmtp(it.value)
             if (fmtp == null) {
-                LKLog.w { "could not parse fmtp: ${it.encode()}" }
+                LKLog.w(null, telemetryMessage = "Could not parse an SDP fmtp attribute") { "could not parse fmtp: ${it.encode()}" }
                 return@mapNotNull null
             }
             it to fmtp
@@ -159,7 +159,7 @@ fun MediaDescription.getExts(): List<Pair<AttributeField, SdpExt>> {
         .mapNotNull {
             val ext = tryParseExt(it.value)
             if (ext == null) {
-                LKLog.w { "could not parse extmap: ${it.encode()}" }
+                LKLog.w(null, telemetryMessage = "Could not parse an SDP extmap attribute") { "could not parse extmap: ${it.encode()}" }
                 return@mapNotNull null
             }
             it to ext

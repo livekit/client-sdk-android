@@ -1,5 +1,5 @@
 /*
- * Copyright 2024-2025 LiveKit, Inc.
+ * Copyright 2024-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -17,12 +17,43 @@
 package io.livekit.android.audio
 
 import android.media.AudioFormat
+import io.livekit.android.util.LKLog
+import io.livekit.android.util.LoggingLevel
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 class MixerAudioBufferCallbackTest {
+
+    /** 100 buffers in an unsupported format: the 1st, 2nd, 4th … 64th warn with their count, the rest are debug. */
+    @Test
+    fun anUnsupportedFormatWarnsAtEachDoubling() {
+        val logged = mutableListOf<Pair<LoggingLevel, String>>()
+        val logger = LKLog.logger
+        val level = LKLog.loggingLevel
+        LKLog.logger = object : LKLog.Logger {
+            override fun log(priority: LoggingLevel, t: Throwable?, message: String) {
+                logged += priority to message
+            }
+        }
+        LKLog.loggingLevel = LoggingLevel.VERBOSE
+        try {
+            val mixer = object : MixerAudioBufferCallback() {
+                override fun onBufferRequest(originalBuffer: ByteBuffer, audioFormat: Int, channelCount: Int, sampleRate: Int, bytesRead: Int, captureTimeNs: Long) =
+                    BufferResponse(ByteBuffer.allocate(bytesRead))
+            }
+            repeat(100) { mixer.onBuffer(ByteBuffer.allocate(4), 77, 1, 1, 4, 0) }
+        } finally {
+            LKLog.logger = logger
+            LKLog.loggingLevel = level
+        }
+        assertEquals(
+            listOf(1, 2, 4, 8, 16, 32, 64).map { "Unsupported audio format: 77 (occurrence $it)" },
+            logged.filter { it.first == LoggingLevel.WARN }.map { it.second },
+        )
+        assertEquals(93, logged.count { it.first == LoggingLevel.DEBUG && it.second == "Unsupported audio format: 77" })
+    }
 
     @Test
     fun mixesByte() {
