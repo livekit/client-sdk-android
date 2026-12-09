@@ -404,9 +404,11 @@ internal constructor(
                 throw e
             }
         }
+        // A replaced attempt's JOIN completing this join is not this attempt's checkpoint.
+        val joinSpan = connectSpan?.takeIf { client.lastJoinCurrent }
         guarded {
-            connectSpan?.step(SpanStep.Signal)
-            connectSpan?.step(SpanStep.JoinRecv)
+            joinSpan?.step(SpanStep.Signal)
+            joinSpan?.step(SpanStep.JoinRecv)
         }
         ensureActive()
 
@@ -441,7 +443,7 @@ internal constructor(
         isSubscriberPrimary = !effectiveOptions.singlePeerConnection && joinResponse.subscriberPrimary
 
         configure(joinResponse, effectiveOptions)
-        guarded { connectSpan?.step(SpanStep.PcCreated) }
+        guarded { joinSpan?.step(SpanStep.PcCreated) }
         // The publisher created above needs the attempt's start time before its first offer, in
         // case video is published before the primary transport connects.
         transport?.publisher?.setConnectStartedAt(startedAtMs)
@@ -751,7 +753,8 @@ internal constructor(
         val forceFullReconnect = fullReconnectOnNext
         fullReconnectOnNext = false
         endSignalSession()
-        val reconnectSpan = guarded { telemetryScope?.start(SpanName.Reconnect(reason), null) }
+        // A replaced attempt's close still reconnects, as before, but is not this session's reconnect to trace.
+        val reconnectSpan = guarded { telemetryScope?.takeIf { client.isCurrentAttempt() }?.start(SpanName.Reconnect(reason), null) }
         val job = coroutineScope.launch(Telemetry.currentSpan.asContextElement(reconnectSpan)) {
             var hasResumedOnce = false
             var hasReconnectedOnce = false
@@ -1644,7 +1647,9 @@ internal constructor(
 
             else -> {
                 close()
-                disconnectReasonForTelemetry = guarded { telemetryDisconnectReason(leave.reason.number) }
+                // A replaced attempt's LEAVE still ends the session, as before, but its reason is not this session's.
+                val number = if (client.isCurrentAttempt()) leave.reason.number else LivekitModels.DisconnectReason.UNKNOWN_REASON_VALUE
+                disconnectReasonForTelemetry = guarded { telemetryDisconnectReason(number) }
                 val disconnectReason = leave.reason.convert()
                 listener?.onEngineDisconnected(disconnectReason)
             }

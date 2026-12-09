@@ -34,6 +34,7 @@ import io.livekit.android.telemetry.guarded
 import io.livekit.android.util.CloseableCoroutineScope
 import io.livekit.android.util.Either
 import io.livekit.android.util.LKLog
+import io.livekit.android.util.LoggingLevel
 import io.livekit.android.util.TimeoutException
 import io.livekit.android.util.rethrowIfCancellationSignal
 import io.livekit.android.util.toWebsocketUrl
@@ -118,12 +119,42 @@ constructor(
 
     /** The Room's open `lk.connect` span, for the signaling checkpoints; null outside the user-initiated connect. */
     internal var connectSpan: TelemetrySpan? = null
+        set(value) {
+            // A new span is a new attempt before its handshake exists: an older socket stamps nothing on it.
+            // The replaced span is not kept: an old attempt's identity is all a later callback needs.
+            attempt.span = null
+            if (value != null) attempt = Attempt(value)
+            field = value
+        }
 
     /** The Room's telemetry scope: signal responses drive the Room's handlers, whose records are filed under it. */
     internal var telemetryScope: TelemetryScope? = null
 
     /** The Room's RTC instrument, for a manual subscribe's intent. */
     internal var rtcTelemetry: RTCTelemetry? = null
+
+    /**
+     * The current telemetry attempt, an identity renewed by each [connectSpan] and handshake.
+     * A socket's callbacks run bound to their handshake's identity, so telemetry tells an older
+     * socket's (same server or not) without keeping its request. Delivery itself is unchanged.
+     */
+    @Volatile
+    private var attempt = Attempt(null)
+
+    /** One attempt and the `lk.connect` span it began under, bound together: a check passed stamps only that span. */
+    private class Attempt(@Volatile var span: TelemetrySpan?)
+
+    /** The attempt whose socket callback, or queued response, this thread runs; null outside one. */
+    private val callbackAttempt = ThreadLocal<Attempt?>()
+
+    /** The attempt whose join its caller cancelled: its socket's failure is not exported. */
+    @Volatile
+    private var cancelledAttempt: Attempt? = null
+
+    /** Whether the last JOIN came from the current attempt's socket; only then it is that attempt's, for telemetry. */
+    @Volatile
+    internal var lastJoinCurrent = true
+        private set
     private lateinit var coroutineScope: CloseableCoroutineScope
 
     /**
@@ -233,6 +264,7 @@ constructor(
             .addHeader("Authorization", "Bearer $token")
             .build()
 
+        val handshake = Attempt(connectSpan).also { attempt = it }
         return withDeadline(SIGNAL_CONNECT_TIMEOUT.milliseconds) {
             suspendCancellableCoroutine { cont ->
                 // Wait for join response through WebSocketListener
@@ -242,9 +274,10 @@ constructor(
                     // onFailure will handle cleanup.
                     LKLog.v { "connect cancelled, abort websocket" }
                     joinContinuation = null
+                    cancelledAttempt = handshake
                     currentWs?.cancel()
                 }
-                currentWs = websocketFactory.newWebSocket(request, this@SignalClient)
+                currentWs = websocketFactory.newWebSocket(request, AttemptListener(handshake))
             }
         }
     }
@@ -311,7 +344,7 @@ constructor(
                 responseFlowJob = coroutineScope.launch {
                     responseFlow.collect { incoming ->
                         responseFlow.resetReplayCache()
-                        handleSignalResponseImpl(incoming.ws, incoming.response, incoming.encoded)
+                        inAttempt(incoming.attempt) { handleSignalResponseImpl(incoming.ws, incoming.response, incoming.encoded) }
                     }
                 }
             }
@@ -345,7 +378,40 @@ constructor(
 
     // --------------------------------- WebSocket Listener --------------------------------------//
     override fun onOpen(webSocket: WebSocket, response: Response) {
-        guarded { connectSpan?.step(SpanStep.WsOpen) }
+        // Read once: a newer attempt installed after this check cannot redirect the stamp to its span.
+        val current = attempt
+        val bound = callbackAttempt.get() ?: current
+        if (bound === current) {
+            guarded { bound.span?.takeIf { it === connectSpan }?.step(SpanStep.WsOpen) }
+        }
+    }
+
+    /**
+     * False while this thread runs a callback of an attempt that a newer span or handshake replaced:
+     * telemetry must not file it under the current session.
+     */
+    internal fun isCurrentAttempt(): Boolean = callbackAttempt.get()?.let { it === attempt } ?: true
+
+    private inline fun <T> inAttempt(id: Attempt?, block: () -> T): T {
+        // Nested: a LEAVE's engine close closes the current socket, whose close may run on this thread.
+        val outer = callbackAttempt.get()
+        callbackAttempt.set(id)
+        try {
+            return block()
+        } finally {
+            callbackAttempt.set(outer)
+        }
+    }
+
+    /** One handshake's socket listener: this client's, with the callbacks bound to [id]. */
+    private inner class AttemptListener(private val id: Attempt) : WebSocketListener() {
+        override fun onOpen(webSocket: WebSocket, response: Response) = inAttempt(id) { this@SignalClient.onOpen(webSocket, response) }
+        override fun onMessage(webSocket: WebSocket, text: String) = inAttempt(id) { this@SignalClient.onMessage(webSocket, text) }
+        override fun onMessage(webSocket: WebSocket, bytes: ByteString) = inAttempt(id) { this@SignalClient.onMessage(webSocket, bytes) }
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) = inAttempt(id) { this@SignalClient.onClosing(webSocket, code, reason) }
+        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = inAttempt(id) { this@SignalClient.onClosed(webSocket, code, reason) }
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) =
+            inAttempt(id) { this@SignalClient.onFailure(webSocket, t, response) }
     }
 
     override fun onMessage(webSocket: WebSocket, text: String) {
@@ -424,11 +490,13 @@ constructor(
         val joinCont = joinContinuation
         joinContinuation = null
 
-        if (reason != null) {
-            LKLog.e(t, telemetryMessage = "Websocket failure") { "websocket failure: $reason" }
+        // Not the response itself: its URL carries the join request, SDP included.
+        val failure = if (reason != null) "websocket failure: $reason" else "websocket failure: ${response?.code} ${response?.message}"
+        if (callbackAttempt.get()?.let { it === cancelledAttempt } == true) {
+            // Its caller cancelled this attempt: the app's logger still gets it, telemetry does not.
+            if (LoggingLevel.ERROR >= LKLog.loggingLevel) LKLog.logger?.log(LoggingLevel.ERROR, t, failure)
         } else {
-            // Not the response itself: its URL carries the join request, SDP included.
-            LKLog.e(t, telemetryMessage = "Websocket failure") { "websocket failure: ${response?.code} ${response?.message}" }
+            LKLog.e(t, telemetryMessage = "Websocket failure") { failure }
         }
 
         if (joinCont != null) {
@@ -843,6 +911,7 @@ constructor(
                     version = serverVersion
                 )
                 lastJoinEncoded = encoded
+                lastJoinCurrent = isCurrentAttempt()
                 joinContinuation?.resumeWith(Result.success(ConnectResult.Join(response.join)))
                 joinContinuation = null
             } else if (response.hasLeave()) {
@@ -889,7 +958,7 @@ constructor(
                 return
             }
         }
-        responseFlow.tryEmit(IncomingSignal(ws, response, encoded))
+        responseFlow.tryEmit(IncomingSignal(ws, response, encoded, callbackAttempt.get()))
     }
 
     private fun handleSignalResponseImpl(ws: WebSocket, response: LivekitRtc.SignalResponse, encoded: ByteArray) {
@@ -1177,6 +1246,8 @@ constructor(
         val ws: WebSocket,
         val response: LivekitRtc.SignalResponse,
         val encoded: ByteArray,
+        /** The attempt whose socket it arrived on, for telemetry. */
+        val attempt: Attempt?,
     )
 
     /**

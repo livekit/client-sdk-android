@@ -101,7 +101,7 @@ internal class RTCTelemetry(private val room: Room, private val scope: Telemetry
                 val publication = event.publication as? RemoteTrackPublication
                 synchronized(transitions) {
                     if (publication?.isDesired == true && event.participant.trackPublications[publication.sid] === publication) {
-                        spanTrack(publication, event.participant as RemoteParticipant)?.let(scope::subscribeStarted)
+                        subscription(publication, event.participant as RemoteParticipant)?.let(scope::subscribeStarted)
                     }
                 }
                 wake.trySend(Unit)
@@ -115,7 +115,7 @@ internal class RTCTelemetry(private val room: Room, private val scope: Telemetry
                 // and never one an unsubscribe retired (a new subscription attaches a new track).
                 val publication = event.publication as? RemoteTrackPublication
                 if (publication?.isDesired == true && publication.track === event.track && event.track !in retired) {
-                    spanTrack(event.publication, event.participant)?.let(scope::subscribed)
+                    subscription(event.publication, event.participant)?.let(scope::subscribed)
                     wake.trySend(Unit) // a manual subscribe starts its wait here
                 }
             }
@@ -147,7 +147,7 @@ internal class RTCTelemetry(private val room: Room, private val scope: Telemetry
 
     /** A manual subscribe: its intent opens `lk.subscribe`, and the poller takes up the core's faster pace at once. */
     fun subscribeIntent(publication: RemoteTrackPublication, participant: RemoteParticipant) {
-        synchronized(transitions) { spanTrack(publication, participant)?.let(scope::subscribeStarted) }
+        synchronized(transitions) { subscription(publication, participant)?.let(scope::subscribeStarted) }
         wake.trySend(Unit)
     }
 
@@ -175,10 +175,16 @@ internal class RTCTelemetry(private val room: Room, private val scope: Telemetry
     private fun reconcileJoinedTracks() {
         for (participant in room.remoteParticipants.values) {
             val pending = participant.trackPublications.values.filter { (it as? RemoteTrackPublication)?.isDesired == true && it.track == null }
-            pending.forEach { publication -> spanTrack(publication, participant)?.let(scope::subscribeStarted) }
+            pending.forEach { publication -> subscription(publication, participant)?.let(scope::subscribeStarted) }
         }
         wake.trySend(Unit)
     }
+
+    /**
+     * Publications that a replaced attempt's JOIN announced: never traced, nor their stats mapped.
+     * Ones their participants publish later are this session's. Held weakly.
+     */
+    val notThisSession: MutableSet<TrackPublication> = Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap()))
 
     /**
      * One report per peer connection, with every track this Room sends or receives. Each getStats()
@@ -221,7 +227,7 @@ internal class RTCTelemetry(private val room: Room, private val scope: Telemetry
 
     /** Still [publication]'s track, not retired by an unsubscribe, and wanted by the app. */
     private fun isCurrent(track: Track, publication: TrackPublication) =
-        publication.track === track && track !in retired && (publication as? RemoteTrackPublication)?.isDesired != false
+        publication.track === track && track !in retired && publication !in notThisSession && (publication as? RemoteTrackPublication)?.isDesired != false
 }
 
 /** The core's idle poll interval: used when asking the core for the next one fails. */
@@ -249,6 +255,10 @@ internal suspend fun pollStats(
 
 internal fun spanTrack(publication: TrackPublication, participant: RemoteParticipant) =
     spanTrack(publication.kind, publication.source, publication.sid, participant.identity?.value)
+
+/** The track a subscription of [publication] is traced as; null for one from a replaced attempt. */
+private fun RTCTelemetry.subscription(publication: TrackPublication, participant: RemoteParticipant) =
+    if (publication in notThisSession) null else spanTrack(publication, participant)
 
 /**
  * Every entry with its standard members as the core takes them, nested maps flattened with a

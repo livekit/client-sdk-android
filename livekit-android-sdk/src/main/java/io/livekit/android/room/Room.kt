@@ -870,15 +870,19 @@ constructor(
         localParticipant.setEnabledPublishCodecs(response.enabledPublishCodecsList)
         updateTelemetryRoom()
 
+        // A replaced attempt's JOIN completes this session (main behavior): the tracks it announced are not this session's to trace.
+        val replacedJoin = !engine.client.lastJoinCurrent
         if (response.otherParticipantsList.isNotEmpty()) {
             response.otherParticipantsList.forEach { info ->
-                getOrCreateRemoteParticipant(Participant.Identity(info.identity), info)
+                getOrCreateRemoteParticipant(Participant.Identity(info.identity), info, replacedJoin)
             }
         }
     }
 
     /** The room and local participant on every telemetry record of this session from now on. */
     private fun updateTelemetryRoom() {
+        // A replaced attempt's JOIN completed this session (main behavior): its room and participant are not this session's.
+        if (!engine.client.lastJoinCurrent) return
         guarded {
             telemetryScope?.setRoom(
                 RoomIdentity(
@@ -1061,6 +1065,7 @@ constructor(
     private fun getOrCreateRemoteParticipant(
         identity: Participant.Identity,
         info: LivekitModels.ParticipantInfo,
+        replacedJoin: Boolean = false,
     ): RemoteParticipant {
         var participant = remoteParticipants[identity]
         if (participant != null) {
@@ -1169,6 +1174,8 @@ constructor(
         }
 
         participant.updateFromInfo(info)
+        // Marked before the map below makes them visible: an app observer may subscribe at once.
+        if (replacedJoin) rtcTelemetry?.notThisSession?.addAll(participant.trackPublications.values)
 
         val newRemoteParticipants = mutableRemoteParticipants.toMutableMap()
         newRemoteParticipants[identity] = participant
