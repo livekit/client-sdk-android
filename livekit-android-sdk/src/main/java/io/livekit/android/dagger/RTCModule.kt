@@ -40,6 +40,9 @@ import io.livekit.android.room.datatrack.LocalDataTrackManagerFactory
 import io.livekit.android.room.datatrack.RemoteDataTrackManagerFactory
 import io.livekit.android.room.framemetadata.DefaultFrameTransformerFactory
 import io.livekit.android.room.framemetadata.FrameTransformerFactory
+import io.livekit.android.telemetry.MicrophoneCapture
+import io.livekit.android.telemetry.Telemetry
+import io.livekit.android.telemetry.reportingTo
 import io.livekit.android.util.LKLog
 import io.livekit.android.util.LoggingLevel
 import io.livekit.android.webrtc.CustomAudioProcessingFactory
@@ -129,24 +132,7 @@ internal object RTCModule {
                             .builder(appContext)
                             .setNativeLibraryName("lkjingle_peerconnection_so")
                             .setFieldTrials(fieldTrials)
-                            .setInjectableLogger(
-                                { s, severity, s2 ->
-                                    if (!LiveKit.enableWebRTCLogging) {
-                                        return@setInjectableLogger
-                                    }
-
-                                    val loggingLevel = when (severity) {
-                                        Logging.Severity.LS_VERBOSE -> LoggingLevel.VERBOSE
-                                        Logging.Severity.LS_INFO -> LoggingLevel.INFO
-                                        Logging.Severity.LS_WARNING -> LoggingLevel.WARN
-                                        Logging.Severity.LS_ERROR -> LoggingLevel.ERROR
-                                        else -> LoggingLevel.OFF
-                                    }
-
-                                    LKLog.log(loggingLevel, null) { "$s2: $s" }
-                                },
-                                Logging.Severity.LS_VERBOSE,
-                            )
+                            .setInjectableLogger({ s, severity, s2 -> onWebRtcLog(s, severity, s2) }, Logging.Severity.LS_VERBOSE)
                             .createInitializationOptions(),
                     )
                     // Only latch after initialize succeeds. If it throws (e.g. the native
@@ -185,6 +171,7 @@ internal object RTCModule {
         moduleCustomizer: ((builder: JavaAudioDeviceModule.Builder) -> Unit)?,
         audioOutputAttributes: AudioAttributes,
         appContext: Context,
+        microphoneCapture: MicrophoneCapture,
         closeableManager: CloseableManager,
         communicationWorkaround: CommunicationWorkaround,
         @Named(InjectionNames.LOCAL_AUDIO_RECORD_SAMPLES_DISPATCHER)
@@ -196,40 +183,8 @@ internal object RTCModule {
             return audioDeviceModuleOverride
         }
 
-        // Set audio record error callbacks.
-        val audioRecordErrorCallback = object : JavaAudioDeviceModule.AudioRecordErrorCallback {
-            override fun onWebRtcAudioRecordInitError(errorMessage: String?) {
-                LKLog.e { "onWebRtcAudioRecordInitError: $errorMessage" }
-            }
-
-            override fun onWebRtcAudioRecordStartError(
-                errorCode: JavaAudioDeviceModule.AudioRecordStartErrorCode?,
-                errorMessage: String?,
-            ) {
-                LKLog.e { "onWebRtcAudioRecordStartError: $errorCode. $errorMessage" }
-            }
-
-            override fun onWebRtcAudioRecordError(errorMessage: String?) {
-                LKLog.e { "onWebRtcAudioRecordError: $errorMessage" }
-            }
-        }
-
-        val audioTrackErrorCallback = object : JavaAudioDeviceModule.AudioTrackErrorCallback {
-            override fun onWebRtcAudioTrackInitError(errorMessage: String?) {
-                LKLog.e { "onWebRtcAudioTrackInitError: $errorMessage" }
-            }
-
-            override fun onWebRtcAudioTrackStartError(
-                errorCode: JavaAudioDeviceModule.AudioTrackStartErrorCode?,
-                errorMessage: String?,
-            ) {
-                LKLog.e { "onWebRtcAudioTrackStartError: $errorCode. $errorMessage" }
-            }
-
-            override fun onWebRtcAudioTrackError(errorMessage: String?) {
-                LKLog.e { "onWebRtcAudioTrackError: $errorMessage" }
-            }
-        }
+        val audioRecordErrorCallback = audioRecordErrors(microphoneCapture)
+        val audioTrackErrorCallback = audioTrackErrors()
 
         val audioRecordStateCallback: JavaAudioDeviceModule.AudioRecordStateCallback = object :
             JavaAudioDeviceModule.AudioRecordStateCallback {
@@ -239,6 +194,7 @@ internal object RTCModule {
 
             override fun onWebRtcAudioRecordStop() {
                 LKLog.v { "Audio recording stops" }
+                microphoneCapture.stopped()
             }
         }
 
@@ -281,11 +237,12 @@ internal object RTCModule {
         @Named(InjectionNames.OVERRIDE_DISABLE_AUDIO_PREWARM)
         disableAudioPrewarm: Boolean,
         audioDeviceModule: AudioDeviceModule,
+        microphoneCapture: MicrophoneCapture,
     ): AudioRecordPrewarmer {
         return if (disableAudioPrewarm) {
             NoAudioRecordPrewarmer()
         } else if (audioDeviceModule is JavaAudioDeviceModule) {
-            JavaAudioRecordPrewarmer(audioDeviceModule)
+            JavaAudioRecordPrewarmer(audioDeviceModule).reportingTo(microphoneCapture)
         } else {
             LKLog.w { "Custom audio device module detected. Audio record prewarming is not available." }
             NoAudioRecordPrewarmer()
@@ -476,4 +433,64 @@ object LibWebrtcInitialization
 private object LibWebrtcInitializationThreadToken : RTCThreadToken {
     override val isDisposed: Boolean
         get() = false
+}
+
+/** WebRTC's log callback: its errors to telemetry, and what the app enabled to the app's logger. */
+internal fun onWebRtcLog(message: String, severity: Logging.Severity, tag: String) {
+    if (severity == Logging.Severity.LS_ERROR) {
+        Telemetry.logWebRtc()
+    }
+    if (!LiveKit.enableWebRTCLogging) {
+        return
+    }
+
+    val loggingLevel = when (severity) {
+        Logging.Severity.LS_VERBOSE -> LoggingLevel.VERBOSE
+        Logging.Severity.LS_INFO -> LoggingLevel.INFO
+        Logging.Severity.LS_WARNING -> LoggingLevel.WARN
+        Logging.Severity.LS_ERROR -> LoggingLevel.ERROR
+        else -> LoggingLevel.OFF
+    }
+
+    // The console only: telemetry already has WebRTC's errors, above.
+    if (loggingLevel >= LKLog.loggingLevel) LKLog.logger?.log(loggingLevel, null, "$tag: $message")
+}
+
+/** The audio device module's capture errors: ERROR with the native text locally, the callback (and its code) in telemetry. */
+internal fun audioRecordErrors(capture: MicrophoneCapture) = object : JavaAudioDeviceModule.AudioRecordErrorCallback {
+    override fun onWebRtcAudioRecordInitError(errorMessage: String?) {
+        LKLog.e(null, telemetryMessage = "onWebRtcAudioRecordInitError") { "onWebRtcAudioRecordInitError: $errorMessage" }
+        capture.failed()
+    }
+
+    override fun onWebRtcAudioRecordStartError(
+        errorCode: JavaAudioDeviceModule.AudioRecordStartErrorCode?,
+        errorMessage: String?,
+    ) {
+        LKLog.e(null, telemetryMessage = "onWebRtcAudioRecordStartError: $errorCode") { "onWebRtcAudioRecordStartError: $errorCode. $errorMessage" }
+        capture.failed()
+    }
+
+    override fun onWebRtcAudioRecordError(errorMessage: String?) {
+        LKLog.e(null, telemetryMessage = "onWebRtcAudioRecordError") { "onWebRtcAudioRecordError: $errorMessage" }
+        capture.failed()
+    }
+}
+
+/** The audio device module's playout errors, as [audioRecordErrors]. */
+internal fun audioTrackErrors() = object : JavaAudioDeviceModule.AudioTrackErrorCallback {
+    override fun onWebRtcAudioTrackInitError(errorMessage: String?) {
+        LKLog.e(null, telemetryMessage = "onWebRtcAudioTrackInitError") { "onWebRtcAudioTrackInitError: $errorMessage" }
+    }
+
+    override fun onWebRtcAudioTrackStartError(
+        errorCode: JavaAudioDeviceModule.AudioTrackStartErrorCode?,
+        errorMessage: String?,
+    ) {
+        LKLog.e(null, telemetryMessage = "onWebRtcAudioTrackStartError: $errorCode") { "onWebRtcAudioTrackStartError: $errorCode. $errorMessage" }
+    }
+
+    override fun onWebRtcAudioTrackError(errorMessage: String?) {
+        LKLog.e(null, telemetryMessage = "onWebRtcAudioTrackError") { "onWebRtcAudioTrackError: $errorMessage" }
+    }
 }

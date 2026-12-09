@@ -38,6 +38,7 @@ import io.livekit.android.room.track.video.CaptureDispatchObserver
 import io.livekit.android.room.track.video.ScaleCropVideoProcessor
 import io.livekit.android.room.track.video.VideoCapturerWithSize
 import io.livekit.android.room.util.EncodingUtils
+import io.livekit.android.telemetry.telemetryPermissionDenied
 import io.livekit.android.util.FlowObservable
 import io.livekit.android.util.LKLog
 import io.livekit.android.util.flowDelegate
@@ -59,6 +60,7 @@ import livekit.org.webrtc.VideoCapturer
 import livekit.org.webrtc.VideoProcessor
 import livekit.org.webrtc.VideoSink
 import livekit.org.webrtc.VideoSource
+import uniffi.livekit_telemetry.CaptureDevice
 import java.util.UUID
 import livekit.LivekitModels.VideoQuality as ProtoVideoQuality
 
@@ -576,6 +578,7 @@ constructor(
             if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) !=
                 PackageManager.PERMISSION_GRANTED
             ) {
+                telemetryPermissionDenied(CaptureDevice.CAMERA)
                 throw SecurityException("Camera permissions are required to create a camera video track.")
             }
 

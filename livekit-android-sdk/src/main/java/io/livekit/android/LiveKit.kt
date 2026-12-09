@@ -23,6 +23,7 @@ import io.livekit.android.dagger.DaggerLiveKitComponent
 import io.livekit.android.dagger.RTCModule
 import io.livekit.android.dagger.create
 import io.livekit.android.room.Room
+import io.livekit.android.telemetry.Telemetry
 import io.livekit.android.util.LKLog
 import io.livekit.android.util.LoggingLevel
 
@@ -86,12 +87,37 @@ object LiveKit {
     var enableFlexFec: Boolean = false
 
     /**
+     * Opts this process out of client telemetry, for the rest of the process.
+     *
+     * Collection stops when this returns, in existing Rooms too, and Rooms created afterwards
+     * collect nothing. Telemetry cannot be turned on again in this process.
+     *
+     * Deleting everything not yet sent (queued, open, or cached on disk by this launch or an
+     * earlier one) then starts in the background. The deletion is best effort: this call does
+     * not wait for it or report its result, and it can fail, leaving files behind. An upload
+     * already in progress can still reach the server, and data already sent cannot be recalled.
+     * Called before the SDK has a [Context] (from [create] or [init]), the deletion starts once
+     * it gets one.
+     *
+     * This call can wait for telemetry work that another thread already started, for example
+     * the first Room's telemetry setup, or a statistics request or sample that is starting.
+     * That wait has no time limit of its own.
+     *
+     * The choice is not remembered across launches. Call this at every launch, before creating
+     * any Room, for example in `Application.onCreate()`. A later call still stops collection in
+     * the Rooms that exist. Creating a Room never waits for the deletion.
+     */
+    @JvmStatic
+    fun disableTelemetry() = Telemetry.disable()
+
+    /**
      * Certain WebRTC classes need to be initialized prior to use.
      *
      * This does not need to be called under normal circumstances, as [LiveKit.create]
      * will handle this for you.
      */
     fun init(appContext: Context) {
+        Telemetry.attach(appContext)
         RTCModule.libWebrtcInitialization(appContext)
     }
 

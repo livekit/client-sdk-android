@@ -16,6 +16,7 @@
 
 package io.livekit.android.util
 
+import io.livekit.android.telemetry.Telemetry
 import io.livekit.android.util.LoggingLevel.DEBUG
 import io.livekit.android.util.LoggingLevel.ERROR
 import io.livekit.android.util.LoggingLevel.INFO
@@ -107,11 +108,37 @@ class LKLog {
         @JvmStatic
         inline fun wtf(t: Throwable?) = log(WTF, t) { "" }
 
-        /** @suppress */
-        inline fun log(loggingLevel: LoggingLevel, t: Throwable? = null, crossinline message: (() -> String)) {
+        /**
+         * A warning whose detail can carry app-controlled text (an RPC method, a stream topic, an
+         * exception from an app handler): the app's logger gets [message] and [t], telemetry only
+         * the fixed [telemetryMessage].
+         */
+        internal inline fun w(t: Throwable?, telemetryMessage: String, crossinline message: () -> String) =
+            log(WARN, t, telemetryMessage, message)
+
+        /** An error whose detail can carry app-controlled text; see [w]. */
+        internal inline fun e(t: Throwable?, telemetryMessage: String, crossinline message: () -> String) =
+            log(ERROR, t, telemetryMessage, message)
+
+        internal inline fun log(loggingLevel: LoggingLevel, t: Throwable?, telemetryMessage: String, crossinline message: () -> String) {
             if (loggingLevel >= LKLog.loggingLevel) {
                 logger?.log(loggingLevel, t, message())
+            }
+            Telemetry.log(loggingLevel, null, telemetryMessage)
+        }
+
+        /** @suppress */
+        inline fun log(loggingLevel: LoggingLevel, t: Throwable? = null, crossinline message: (() -> String)) {
+            val console = loggingLevel >= LKLog.loggingLevel
+            // Telemetry captures warnings and errors whatever the console level.
+            if (console || Telemetry.captures(loggingLevel)) {
+                val text = message()
+                if (console) {
+                    logger?.log(loggingLevel, t, text)
+                }
+                Telemetry.log(loggingLevel, t, text)
             }
         }
     }
 }
+
