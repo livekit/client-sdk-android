@@ -50,6 +50,11 @@ internal constructor(
 ) {
     private class Entry(val transformer: FrameMetadataTransformer) {
         var chain: FrameTransformerChain? = null
+
+        fun dispose() {
+            chain?.dispose()
+            transformer.dispose()
+        }
     }
 
     private val lock = Any()
@@ -84,8 +89,7 @@ internal constructor(
         val localTrack = track as LocalVideoTrack
         localTrack.frameMetadataStampState.disarm()
         localTrack.detachFrameMetadataTransformer()
-        entry.chain?.dispose()
-        entry.transformer.dispose()
+        entry.dispose()
     }
 
     /**
@@ -98,20 +102,26 @@ internal constructor(
         if (track !is RemoteVideoTrack) {
             return null
         }
-        if (publication.trackInfo?.packetTrailerFeaturesList.isNullOrEmpty()) {
-            return null
+        val transformer = if (publication.trackInfo?.packetTrailerFeaturesList.isNullOrEmpty()) {
+            null
+        } else {
+            factory.createFrameMetadataTransformer(FrameMetadataTransformer.Direction.RECEIVE)
         }
-        // The client isn't told when the server stops sending a track, so a resubscribe arrives
-        // with the earlier subscription's track still here. Every subscribe builds a new track
-        // object, so that track is found by sid. This also gives a track added twice a fresh
-        // transformer.
-        val previousTracks = synchronized(lock) { subscribed.keys.filter { it.sid == publication.sid } }
-        previousTracks.forEach { removeSubscribedTrack(it) }
-        val transformer = factory.createFrameMetadataTransformer(FrameMetadataTransformer.Direction.RECEIVE)
-        synchronized(lock) {
-            subscribed[track] = Entry(transformer)
+        // Replacing the earlier entries and attaching the new one happen in one locked block, so a
+        // removal can't run in between and leave the track with a disposed transformer.
+        val previousEntries = synchronized(lock) {
+            // The client isn't told when the server stops sending a track, so a resubscribe arrives
+            // with the earlier subscription's track still here, even if this subscription has no
+            // transformer. Every subscribe builds a new track object, so that track is found by
+            // sid. This also gives a track added twice a fresh transformer.
+            val previous = subscribed.keys.filter { it.sid == publication.sid }.mapNotNull { detachSubscribed(it) }
+            if (transformer != null) {
+                subscribed[track] = Entry(transformer)
+                track.setFrameMetadataTransformer(transformer)
+            }
+            previous
         }
-        track.setFrameMetadataTransformer(transformer)
+        previousEntries.forEach { it.dispose() }
         return transformer
     }
 
@@ -133,12 +143,20 @@ internal constructor(
     }
 
     internal fun removeSubscribedTrack(track: Track) {
-        val entry = synchronized(lock) { subscribed.remove(track) } ?: return
-        // Stops lookups before disposing. A disabled receive transformer stops stripping trailers,
-        // so it's disposed without being disabled first.
+        synchronized(lock) { detachSubscribed(track) }?.dispose()
+    }
+
+    /**
+     * Removes [track]'s entry and stops its lookups, and returns the entry for the caller to
+     * dispose after releasing the lock. Call it under the lock, so an add can't attach a
+     * transformer that's about to be disposed.
+     */
+    private fun detachSubscribed(track: Track): Entry? {
+        val entry = subscribed.remove(track) ?: return null
+        // A disabled receive transformer stops stripping trailers, so it's disposed without being
+        // disabled first.
         (track as RemoteVideoTrack).setFrameMetadataTransformer(null)
-        entry.chain?.dispose()
-        entry.transformer.dispose()
+        return entry
     }
 
     /**

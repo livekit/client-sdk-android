@@ -599,6 +599,25 @@ class FrameMetadataMockE2ETest : MockE2ETest() {
     }
 
     @Test
+    fun resubscribeWithoutFeaturesDisposesThePreviousTransformer() = runTest {
+        connect()
+        joinRemoteParticipant(listOf(PacketTrailerFeature.PTF_USER_TIMESTAMP))
+        factory.lookupResult = { RtcFrameMetadata(55L, 6L, null) }
+        subscribeRemoteVideo()
+        val firstTrack = remoteVideoTrack()
+        val firstTransformer = receiveTransformers().single()
+
+        // The same track, now declared without features, subscribed again.
+        joinRemoteParticipant(emptyList())
+        subscribeRemoteVideo()
+
+        Mockito.verify(firstTransformer).dispose()
+        assertNull(firstTrack.lookupFrameMetadata(1234L))
+        assertEquals(1, receiveTransformers().size)
+        assertNull(remoteVideoTrack().lookupFrameMetadata(1234L))
+    }
+
+    @Test
     fun disconnectDisposesEverything() = runTest {
         connect()
         room.localParticipant.publishVideoTrack(createLocalTrack(), VideoTrackPublishOptions(frameMetadata = metadataOptions))
