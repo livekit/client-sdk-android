@@ -156,8 +156,14 @@ constructor(
                 if (localResult is Either.Right) {
                     return@launchRTCIfNotClosed Either.Right("Could not set the initial offer: ${localResult.value}")
                 }
+                if (isClosed()) {
+                    return@launchRTCIfNotClosed Either.Right("PCT is closed.")
+                }
             }
             val result = peerConnection.setRemoteDescription(sd)
+            if (isClosed()) {
+                return@launchRTCIfNotClosed Either.Right("PCT is closed.")
+            }
             initialOffer = null
             if (result is Either.Left) {
                 pendingCandidates.forEach { pending ->
@@ -262,6 +268,9 @@ constructor(
                         // TODO: handle when ICE restart is needed but we don't have a remote description
                         // the best thing to do is to recreate the peerconnection
                         peerConnection.setRemoteDescription(curSd)
+                        if (isClosed()) {
+                            return@launchRTCIfNotClosed
+                        }
                     } else {
                         renegotiate = true
                         return@launchRTCIfNotClosed
