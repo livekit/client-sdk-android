@@ -41,7 +41,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.anyOrNull
-import org.mockito.kotlin.atLeastOnce
 import org.mockito.kotlin.doReturn
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
@@ -156,7 +155,7 @@ class RoomAudioHandlerMockE2ETest : MockE2ETest() {
     }
 
     @Test
-    fun aCancelledConnectStopsTheHandlerAndPermitsAReconnect() = runTest {
+    fun aCancelledConnectEndsItsSpanOnceAndADisconnectPermitsAReconnect() = runTest {
         val span = mock<TelemetrySpan>()
         room.telemetryScope = mock<TelemetryScope> { on { start(any(), anyOrNull()) } doReturn span }
         val handler = RecordingHandler()
@@ -167,15 +166,24 @@ class RoomAudioHandlerMockE2ETest : MockE2ETest() {
         caller.cancelAndJoin()
         testScheduler.runCurrent()
 
+        // As on main: the Room stays CONNECTING, with its scope and handler, until the app disconnects.
+        assertEquals(Room.State.CONNECTING, room.state)
+        assertTrue("the Room's scope lives on", attemptScope().coroutineContext.job.isActive)
+        assertEquals(listOf("start"), handler.calls)
+        verify(span).cancel()
+        verify(span, never()).fail(any())
+
+        room.disconnect()
+        awaitEndedSession()
         assertEquals(Room.State.DISCONNECTED, room.state)
         assertTrue("the attempt's scope and children ended", !attemptScope().coroutineContext.job.isActive)
         assertEquals(listOf("start", "stop"), handler.calls)
-        verify(span, atLeastOnce()).cancel() // the attempt's end, then the disconnect's: a no-op in the core
-        verify(span, never()).fail(any())
+        verify(span).cancel()
 
         connect()
         assertEquals(Room.State.CONNECTED, room.state)
         assertEquals(listOf("start", "stop", "start"), handler.calls)
+        verify(span).cancel()
     }
 
     @Test
@@ -314,7 +322,7 @@ class RoomAudioHandlerMockE2ETest : MockE2ETest() {
         assertTrue("A ends as the app's disconnect: $a", a is CancellationException)
         assertNull("B joins", b)
         assertEquals("B stays connected", Room.State.CONNECTED, room.state)
-        verify(spanA, atLeastOnce()).cancel() // the disconnect, then A's own end: a no-op in the core
+        verify(spanA).cancel()
         verify(spanA, never()).fail(any())
         verify(spanB, never()).cancel()
         verify(spanB, never()).fail(any())

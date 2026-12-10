@@ -49,6 +49,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asContextElement
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
@@ -147,7 +148,7 @@ constructor(
     /** The attempt whose socket callback, or queued response, this thread runs; null outside one. */
     private val callbackAttempt = ThreadLocal<Attempt?>()
 
-    /** The attempt whose join its caller cancelled: its socket's failure is not exported. */
+    /** The attempt whose join its caller cancelled: its socket's errors reach only the app's logger. */
     @Volatile
     private var cancelledAttempt: Attempt? = null
 
@@ -265,6 +266,8 @@ constructor(
             .build()
 
         val handshake = Attempt(connectSpan).also { attempt = it }
+        // The deadline below cancels only itself: its timeout leaves the caller active and is a real failure.
+        val caller = currentCoroutineContext()[Job]
         return withDeadline(SIGNAL_CONNECT_TIMEOUT.milliseconds) {
             suspendCancellableCoroutine { cont ->
                 // Wait for join response through WebSocketListener
@@ -274,7 +277,7 @@ constructor(
                     // onFailure will handle cleanup.
                     LKLog.v { "connect cancelled, abort websocket" }
                     joinContinuation = null
-                    cancelledAttempt = handshake
+                    if (caller?.isCancelled != false) cancelledAttempt = handshake
                     currentWs?.cancel()
                 }
                 currentWs = websocketFactory.newWebSocket(request, AttemptListener(handshake))
@@ -454,6 +457,8 @@ constructor(
         if (webSocket != currentWs) {
             return
         }
+        // Its caller cancelled this attempt: the app's logger still gets its errors, telemetry does not.
+        val callerCancelled = callbackAttempt.get()?.let { it === cancelledAttempt } == true
         var reason: String? = null
         // The validate endpoint explains a rejected handshake; its status wins over the
         // handshake's when it answers with an error.
@@ -479,7 +484,7 @@ constructor(
                 body?.close()
             }
         } catch (e: Throwable) {
-            LKLog.e(e) { "failed to validate connection" }
+            if (callerCancelled) appError(e, "failed to validate connection") else LKLog.e(e) { "failed to validate connection" }
         }
 
         val wasConnected = isConnected
@@ -492,12 +497,7 @@ constructor(
 
         // Not the response itself: its URL carries the join request, SDP included.
         val failure = if (reason != null) "websocket failure: $reason" else "websocket failure: ${response?.code} ${response?.message}"
-        if (callbackAttempt.get()?.let { it === cancelledAttempt } == true) {
-            // Its caller cancelled this attempt: the app's logger still gets it, telemetry does not.
-            if (LoggingLevel.ERROR >= LKLog.loggingLevel) LKLog.logger?.log(LoggingLevel.ERROR, t, failure)
-        } else {
-            LKLog.e(t, telemetryMessage = "Websocket failure") { failure }
-        }
+        if (callerCancelled) appError(t, failure) else LKLog.e(t, telemetryMessage = "Websocket failure") { failure }
 
         if (joinCont != null) {
             // The caller of join/reconnect receives the error through the continuation and decides
@@ -518,6 +518,11 @@ constructor(
                 code = response?.code ?: CLOSE_REASON_WEBSOCKET_FAILURE,
             )
         }
+    }
+
+    /** An error for the app's logger only, as [LKLog.e] logs it there. */
+    private fun appError(t: Throwable?, message: String) {
+        if (LoggingLevel.ERROR >= LKLog.loggingLevel) LKLog.logger?.log(LoggingLevel.ERROR, t, message)
     }
 
     private fun handleWebSocketClose(reason: String, code: Int) {

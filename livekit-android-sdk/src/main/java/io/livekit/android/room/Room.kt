@@ -111,6 +111,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.cancel
@@ -120,6 +121,7 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.plus
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -225,11 +227,22 @@ constructor(
     private val audioSyncing = AtomicBoolean(false)
 
     /** The user-initiated connect, open from [connect] to [onEngineConnected]; the engine stamps its checkpoints. */
+    @Volatile
     private var connectSpan: TelemetrySpan? = null
         set(value) {
             field = value
             engine.connectSpan = value
         }
+
+    private val connectSpanLock = Any()
+
+    /**
+     * Takes [span] for its one terminal effect: non-null only while it is still [connectSpan], which
+     * it then clears. Every path that ends the connect span claims it here, so none ends it twice.
+     */
+    private fun claimConnectSpan(span: TelemetrySpan?): TelemetrySpan? = synchronized(connectSpanLock) {
+        span?.takeIf { it === connectSpan }?.also { connectSpan = null }
+    }
 
     /**
      * Records an app event in this Room's telemetry, exported as `custom.<name>` next to the SDK's
@@ -590,6 +603,7 @@ constructor(
         val attempt: TelemetrySpan?
         val attemptNumber: Int
         val attemptScope: CoroutineScope
+        val attemptTelemetry: Job
         val audioStarted: CompletableDeferred<Unit>
         stateLock.withLock {
             if (state != State.DISCONNECTED) {
@@ -621,7 +635,9 @@ constructor(
 
             attemptScope = CoroutineScope(defaultDispatcher + SupervisorJob() + Telemetry.currentScope.asContextElement(telemetryScope))
             coroutineScope = attemptScope
-            rtcTelemetry?.start(attemptScope)
+            // Its own job: a cancelled caller stops this attempt's stats without touching the Room's state.
+            attemptTelemetry = Job(attemptScope.coroutineContext.job)
+            rtcTelemetry?.start(attemptScope + attemptTelemetry)
 
             roomOptions = getCurrentRoomOptions()
 
@@ -649,7 +665,7 @@ constructor(
             syncAudioHandler()
             audioStarted.await()
         } catch (e: Exception) {
-            endAttempt(e, attemptNumber)
+            endAttempt(e, attemptNumber, attempt, attemptTelemetry)
         }
 
         // Use an empty coroutineExceptionHandler since we want to
@@ -757,23 +773,30 @@ constructor(
             outerHandler.dispose()
             error = cause
             // Here, not after join(): a cancelled caller leaves join() before this attempt ends,
-            // and an open `lk.connect` holds uploads. Only this attempt's span; ending twice is a no-op.
-            if (cause != null) guarded { attempt?.end(cause) }
+            // and an open `lk.connect` holds uploads. Only this attempt's span, if nothing ended it first.
+            if (cause != null) claimConnectSpan(attempt)?.let { guarded { it.end(cause) } }
         }
         try {
             connectJob.join()
         } catch (e: CancellationException) {
-            endAttempt(e, attemptNumber) // a cancelled caller leaves join() before its attempt ends
+            // A cancelled caller leaves join() before its attempt ends.
+            endAttempt(e, attemptNumber, attempt, attemptTelemetry)
         }
-        error?.let { endAttempt(it, attemptNumber) }
+        error?.let { endAttempt(it, attemptNumber, attempt, attemptTelemetry) }
     }
 
     /**
-     * Ends attempt [attemptNumber] of [connect], which failed with [e], and throws [e]: a cancelled
-     * caller as the app's own disconnect. A no-op after a disconnect or once a newer attempt started.
+     * Ends attempt [attemptNumber] of [connect], which failed with [e], and throws [e]. A failure
+     * disconnects, unless a disconnect or a newer attempt came first. A cancelled caller leaves the
+     * Room's state as it is, as before telemetry: only the attempt's [span] and [telemetry] end.
      */
-    private fun endAttempt(e: Throwable, attemptNumber: Int): Nothing {
-        handleDisconnect(if (e is CancellationException) DisconnectReason.CLIENT_INITIATED else DisconnectReason.JOIN_FAILURE, attemptNumber)
+    private fun endAttempt(e: Throwable, attemptNumber: Int, span: TelemetrySpan?, telemetry: Job): Nothing {
+        if (e is CancellationException) {
+            claimConnectSpan(span)?.let { guarded { it.end(e) } }
+            telemetry.cancel()
+        } else {
+            handleDisconnect(DisconnectReason.JOIN_FAILURE, attemptNumber)
+        }
         throw e
     }
 
@@ -1265,11 +1288,10 @@ constructor(
 
                 state = State.DISCONNECTED
                 guarded {
-                    connectSpan?.run { if (reason == DisconnectReason.CLIENT_INITIATED) cancel() else fail(reason.name) }
+                    claimConnectSpan(connectSpan)?.run { if (reason == DisconnectReason.CLIENT_INITIATED) cancel() else fail(reason.name) }
                     // Once per real session: never on a reconnect.
                     telemetryScope?.disconnected(engine.disconnectReasonForTelemetry ?: reason.telemetry)
                 }
-                connectSpan = null
                 cleanupRoom()
                 engine.close()
 
@@ -1515,16 +1537,16 @@ constructor(
      * @suppress
      */
     override fun onEngineConnected() {
-        state = State.CONNECTED
+        // Ended before the state's observers run: their app code may end this session and start the next one.
         guarded {
-            connectSpan?.run {
+            claimConnectSpan(connectSpan)?.run {
                 step(SpanStep.Engine)
                 step(SpanStep.PcConnected)
                 step(SpanStep.RoomConnected)
                 end(SpanOutcome.OK, null)
             }
         }
-        connectSpan = null
+        state = State.CONNECTED
         eventBus.postEvent(RoomEvent.Connected(this), coroutineScope)
     }
 

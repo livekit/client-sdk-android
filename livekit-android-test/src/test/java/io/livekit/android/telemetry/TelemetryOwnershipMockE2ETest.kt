@@ -61,8 +61,8 @@ import uniffi.livekit_telemetry.SpanName
 import java.io.IOException
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import uniffi.livekit_telemetry.DisconnectReason as FfiDisconnectReason
 
@@ -313,6 +313,54 @@ class TelemetryOwnershipMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest
     }
 
     @Test
+    fun aConnectedObserverStartingTheNextConnectLeavesItsSpanAlone() = runTest {
+        connectSignal()
+        val a = connects.single()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        // App code that runs on the thread announcing CONNECTED and holds it there.
+        val observer = launch(Executor { it.run() }.asCoroutineDispatcher(), start = CoroutineStart.UNDISPATCHED) {
+            room::state.flow.collect { state ->
+                if (state == Room.State.CONNECTED && entered.count != 0L) {
+                    entered.countDown()
+                    check(release.await(8, TimeUnit.SECONDS))
+                }
+            }
+        }
+        val pc = if (singlePeerConnection) getPublisherPeerConnection() else getSubscriberPeerConnection()
+        val connected = thread(isDaemon = true) { pc.moveToIceConnectionState(livekit.org.webrtc.PeerConnection.IceConnectionState.CONNECTED) }
+        try {
+            assertTrue("A reached its CONNECTED observer", entered.await(5, TimeUnit.SECONDS))
+            room.disconnect()
+            awaitEnded()
+            val b = async(start = CoroutineStart.UNDISPATCHED) { runCatching { connectTo("ws://other-project.invalid") } }
+            testScheduler.runCurrent()
+            val spanB = connects.last()
+            assertTrue(spanB !== a)
+            release.countDown()
+            connected.join(5_000)
+            assertTrue(!connected.isAlive)
+            assertEquals("B stamped by A's CONNECTED", listOf<String>(), steps(spanB))
+            assertEquals(0, terminals(spanB).size)
+
+            wsFactory.listener.onOpen(wsFactory.ws, createOpenResponse(wsFactory.request))
+            simulateMessageFromServer(TestData.JOIN)
+            testScheduler.runCurrent()
+            assertTrue(b.await().isSuccess)
+            connectPeerConnection()
+            testScheduler.runCurrent()
+            assertEquals(Room.State.CONNECTED, room.state)
+            // Each ends once, on its own connect.
+            assertEquals(listOf("end"), terminals(a))
+            assertEquals(listOf("end"), terminals(spanB))
+            assertEquals(1, steps(spanB).count { it == "RoomConnected" })
+        } finally {
+            release.countDown()
+            observer.cancelAndJoin()
+        }
+    }
+
+    @Test
     fun aReleasedRoomKeepsNoEndedConnectSpan() = runTest {
         validateWith(403)
         val a = launch(start = CoroutineStart.UNDISPATCHED) { connectTo(TestData.EXAMPLE_URL) }
@@ -330,6 +378,7 @@ class TelemetryOwnershipMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest
         // The attempts stay, for identity; the spans they began under are not kept past their end.
         assertEquals(null, field(field(client, "attempt")!!, "span"))
         assertEquals(null, field(field(client, "cancelledAttempt")!!, "span"))
+        assertEquals(listOf("cancel"), terminals(first))
         assertEquals(listOf("end"), terminals(second))
     }
 

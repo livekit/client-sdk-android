@@ -373,7 +373,7 @@ class TelemetryPlatformTest : MockE2ETest() {
     }
 
     @Test
-    fun aConnectCancelledInItsHandshakeCancelsItsAttemptAndDisconnects() = runTest {
+    fun aConnectCancelledInItsHandshakeCancelsItsAttemptOnce() = runTest {
         val span = mock<TelemetrySpan>()
         val scope = mock<TelemetryScope>()
         doReturn(span).whenever(scope).start(any(), anyOrNull())
@@ -385,9 +385,14 @@ class TelemetryPlatformTest : MockE2ETest() {
 
         caller.cancelAndJoin()
         testScheduler.runCurrent()
-        verify(span, atLeastOnce()).cancel() // the attempt's end, then the disconnect's: a no-op in the core
+        verify(span).cancel()
         verify(span, never()).fail(any())
+        assertEquals("main's state after a cancelled connect", Room.State.CONNECTING, room.state)
+
+        // The app's own disconnect ends the session, not the attempt's span a second time.
+        room.disconnect()
         assertEquals(Room.State.DISCONNECTED, room.state)
+        verify(span).cancel()
     }
 
     @Test
@@ -401,9 +406,13 @@ class TelemetryPlatformTest : MockE2ETest() {
         verify(scope).start(eq(SpanName.Connect), anyOrNull())
         caller.cancel()
         testScheduler.runCurrent()
-        verify(span, atLeastOnce()).cancel()
+        verify(span).cancel()
         verify(span, never()).fail(any())
+        assertEquals("main's state after a cancelled connect", Room.State.CONNECTING, room.state)
+
+        room.disconnect()
         assertEquals(Room.State.DISCONNECTED, room.state)
+        verify(span).cancel()
     }
 
     @Test
