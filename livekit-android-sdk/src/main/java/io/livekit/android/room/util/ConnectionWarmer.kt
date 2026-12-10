@@ -20,6 +20,7 @@ import io.livekit.android.util.executeAsync
 import io.livekit.android.util.toHttpUrl
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import javax.inject.Inject
@@ -31,8 +32,13 @@ interface ConnectionWarmer {
 class OkHttpConnectionWarmer
 @Inject
 constructor(
-    private val okHttpClient: OkHttpClient,
+    okHttpClient: OkHttpClient,
 ) : ConnectionWarmer {
+    // OkHttp pools by address, which includes the protocols: match the signal WebSocket's HTTP/1.1.
+    private val okHttpClient = okHttpClient.newBuilder()
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .build()
+
     @OptIn(ExperimentalCoroutinesApi::class)
     override suspend fun fetch(url: String): Response {
         val request = Request.Builder()
