@@ -95,6 +95,22 @@ class MockPeerConnection(
         }
     }
 
+    var holdRemoteDescriptionCallbacks = false
+    private val heldRemoteDescriptionCallbacks = mutableListOf<SdpObserver>()
+
+    val heldRemoteDescriptionCount: Int
+        get() = synchronized(heldRemoteDescriptionCallbacks) { heldRemoteDescriptionCallbacks.size }
+
+    fun completeHeldRemoteDescriptions() {
+        val held = synchronized(heldRemoteDescriptionCallbacks) {
+            heldRemoteDescriptionCallbacks.toList().also { heldRemoteDescriptionCallbacks.clear() }
+        }
+        held.forEach { it.onSetSuccess() }
+    }
+
+    @Volatile
+    var iceCandidatesAddedAfterDispose = 0
+
     override fun getRemoteDescription(): SessionDescription? = remoteDesc
     override fun setRemoteDescription(observer: SdpObserver, sdp: SessionDescription) {
         if (sdp.description.isEmpty()) {
@@ -109,7 +125,11 @@ class MockPeerConnection(
         }
 
         remoteDesc = sdp
-        observer.onSetSuccess()
+        if (holdRemoteDescriptionCallbacks) {
+            synchronized(heldRemoteDescriptionCallbacks) { heldRemoteDescriptionCallbacks.add(observer) }
+        } else {
+            observer.onSetSuccess()
+        }
 
         if (signalingState() == SignalingState.STABLE) {
             moveToIceConnectionState(IceConnectionState.CONNECTED)
@@ -139,7 +159,13 @@ class MockPeerConnection(
      */
     var offerDescription: String = "local_offer"
 
+    @Volatile
+    var offersCreatedAfterDispose = 0
+
     override fun createOffer(observer: SdpObserver?, constraints: MediaConstraints?) {
+        if (closed) {
+            offersCreatedAfterDispose++
+        }
         lastOfferConstraints = constraints
         val sdp = SessionDescription(SessionDescription.Type.OFFER, offerDescription)
         observer?.onCreateSuccess(sdp)
@@ -162,6 +188,9 @@ class MockPeerConnection(
     }
 
     override fun addIceCandidate(candidate: IceCandidate?): Boolean {
+        if (closed) {
+            iceCandidatesAddedAfterDispose++
+        }
         return true
     }
 
