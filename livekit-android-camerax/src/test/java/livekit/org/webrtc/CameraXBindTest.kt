@@ -17,11 +17,31 @@
 package livekit.org.webrtc
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Test
 import java.util.concurrent.Executor
 import java.util.concurrent.RejectedExecutionException
 
 class CameraXBindTest {
+    @Test
+    fun inlineExecutorDoesNotTreatAThrowingFailureCallbackAsASecondBindFailure() {
+        val binding = IllegalArgumentException("binding failed")
+        val callback = IllegalStateException("callback failed")
+        val failures = mutableListOf<Exception>()
+        val thrown = assertThrows(IllegalStateException::class.java) {
+            executeCameraBind(
+                executor = { Executor(Runnable::run) },
+                onFailure = {
+                    failures.add(it)
+                    throw callback
+                },
+            ) { throw binding }
+        }
+        assertSame(callback, thrown)
+        assertEquals(listOf(binding), failures)
+    }
+
     @Test
     fun acquisitionSubmissionAndAsynchronousBindingReportTheOriginalFailureOnce() {
         val acquisition = IllegalStateException("executor unavailable")

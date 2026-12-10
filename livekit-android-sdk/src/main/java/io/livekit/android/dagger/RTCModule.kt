@@ -21,6 +21,7 @@ import android.javax.sdp.SdpFactory
 import android.media.AudioAttributes
 import android.media.MediaRecorder
 import android.os.Build
+import androidx.annotation.RestrictTo
 import dagger.Module
 import dagger.Provides
 import dagger.Reusable
@@ -435,10 +436,36 @@ private object LibWebrtcInitializationThreadToken : RTCThreadToken {
         get() = false
 }
 
+private const val CAMERA_X_TAG = "CameraXSession"
+private val cameraXLocalMessage = ThreadLocal<String>()
+
+/**
+ * Sends the CameraX SDK error's detailed companion line to the installed WebRTC logger.
+ * @suppress
+ */
+@RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+fun logCameraXErrorLocally(error: String) {
+    val message = "Error: $error"
+    val previous = cameraXLocalMessage.get()
+    cameraXLocalMessage.set(message)
+    try {
+        Logging.e(CAMERA_X_TAG, message)
+    } finally {
+        if (previous == null) cameraXLocalMessage.remove() else cameraXLocalMessage.set(previous)
+    }
+}
+
 /** WebRTC's log callback: its errors to telemetry, and what the app enabled to the app's logger. */
 internal fun onWebRtcLog(message: String, severity: Logging.Severity, tag: String) {
     if (severity == Logging.Severity.LS_ERROR) {
-        Telemetry.logWebRtc()
+        // Logging.e invokes the injected Java logger synchronously. Consume only this SDK
+        // emission, before calling app code that may itself log another error.
+        @Suppress("AvoidReferentialEquality")
+        if (tag == CAMERA_X_TAG && message === cameraXLocalMessage.get()) {
+            cameraXLocalMessage.remove()
+        } else {
+            Telemetry.logWebRtc()
+        }
     }
     if (!LiveKit.enableWebRTCLogging) {
         return

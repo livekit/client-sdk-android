@@ -25,6 +25,7 @@ import io.livekit.android.dagger.LiveKitComponent
 import io.livekit.android.dagger.MemoryModule
 import io.livekit.android.dagger.UniffiModule
 import io.livekit.android.room.RTCEngine
+import io.livekit.android.room.track.LocalVideoTrack
 import io.livekit.android.test.mock.MockFrameTransformerFactory
 import io.livekit.android.test.mock.MockNetworkCallbackRegistry
 import io.livekit.android.test.mock.MockWebSocketFactory
@@ -56,6 +57,8 @@ interface TestLiveKitComponent : LiveKitComponent {
     fun localDataTrackManagerFactory(): MockLocalDataTrackManagerFactory
 
     fun remoteDataTrackManagerFactory(): MockRemoteDataTrackManagerFactory
+
+    fun localVideoTrackFactory(): LocalVideoTrack.Factory
 
     fun frameTransformerFactory(): MockFrameTransformerFactory
 

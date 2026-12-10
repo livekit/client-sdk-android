@@ -44,10 +44,12 @@ import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
+import io.livekit.android.dagger.logCameraXErrorLocally
 import io.livekit.android.util.LKLog
 import livekit.org.webrtc.CameraEnumerationAndroid.CaptureFormat
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * @suppress
@@ -277,7 +279,13 @@ internal constructor(
     private fun failToOpen(e: Exception) {
         LKLog.e(e) { "Failed to open camera" }
         val notify = Runnable {
-            if (state != SessionState.STOPPED) stopWithError("Failed to open camera: $e")
+            if (state == SessionState.STOPPED) return@Runnable
+            val error = "Failed to open camera: $e"
+            try {
+                logCameraXErrorLocally(error)
+            } finally {
+                stopWithError(error)
+            }
         }
         if (Thread.currentThread() === cameraThreadHandler.looper.thread) notify.run() else cameraThreadHandler.post(notify)
     }
@@ -392,16 +400,20 @@ internal constructor(
 }
 
 internal fun executeCameraBind(executor: () -> Executor, onFailure: (Exception) -> Unit, bind: () -> Unit) {
+    val reportingBindFailure = AtomicBoolean()
     val task = Runnable {
         try {
             bind()
         } catch (e: Exception) {
+            reportingBindFailure.set(true)
             onFailure(e)
         }
     }
     try {
         executor().execute(task)
     } catch (e: Exception) {
+        // A direct executor can propagate the failure callback's own exception through execute.
+        if (reportingBindFailure.get()) throw e
         onFailure(e)
     }
 }

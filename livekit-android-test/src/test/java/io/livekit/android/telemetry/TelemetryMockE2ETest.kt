@@ -40,16 +40,22 @@ import io.livekit.android.room.ReconnectType
 import io.livekit.android.room.Room
 import io.livekit.android.room.isTrustedRegionUrl
 import io.livekit.android.room.participant.Participant
+import io.livekit.android.room.participant.VideoTrackPublishOptions
 import io.livekit.android.room.rpc.RPC_RESPONSE_DATA_STREAM_TOPIC
 import io.livekit.android.room.rpc.RpcRequestAttrs
+import io.livekit.android.room.track.FrameMetadataPublishOptions
 import io.livekit.android.room.track.LocalAudioTrack
 import io.livekit.android.room.track.LocalAudioTrackOptions
+import io.livekit.android.room.track.LocalVideoTrackOptions
 import io.livekit.android.test.MockE2ETest
 import io.livekit.android.test.mock.MockAudioStreamTrack
 import io.livekit.android.test.mock.MockDataChannel
 import io.livekit.android.test.mock.MockMediaStream
 import io.livekit.android.test.mock.MockPeerConnection
 import io.livekit.android.test.mock.MockRtpReceiver
+import io.livekit.android.test.mock.MockVideoCapturer
+import io.livekit.android.test.mock.MockVideoSource
+import io.livekit.android.test.mock.MockVideoStreamTrack
 import io.livekit.android.test.mock.TestData
 import io.livekit.android.test.mock.createMediaStreamId
 import io.livekit.android.test.mock.dagger.DaggerTestLiveKitComponent
@@ -89,6 +95,7 @@ import livekit.LivekitModels
 import livekit.LivekitModels.DataStream
 import livekit.LivekitRtc
 import livekit.org.webrtc.AudioTrack
+import livekit.org.webrtc.CameraXFailureControl
 import livekit.org.webrtc.IceCandidate
 import livekit.org.webrtc.Loggable
 import livekit.org.webrtc.Logging
@@ -102,6 +109,8 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
@@ -291,6 +300,20 @@ class TelemetryMockE2ETest : MockE2ETest() {
             simulateMessageFromServer(update)
             testScheduler.runCurrent()
         }
+        // An app-supplied track can be published with metadata without an SDK stamping processor.
+        val trackName = "LK_TEST_FRAME_METADATA_TRACK_CANARY"
+        val customVideo = component.localVideoTrackFactory().create(
+            MockVideoCapturer(),
+            MockVideoSource(),
+            trackName,
+            LocalVideoTrackOptions(),
+            MockVideoStreamTrack(),
+            null,
+        )
+        assertTrue(room.localParticipant.publishVideoTrack(customVideo, VideoTrackPublishOptions(frameMetadata = FrameMetadataPublishOptions(timestamp = true))))
+        val localWarning = "Track $trackName has no frame metadata stamping processor; only values set on its frames will be sent."
+        assertEquals(listOf(LoggingLevel.WARN to "$localWarning null"), synchronized(appLog) { appLog.filter { localWarning in it.second } })
+
         val refusedTraces = appTextCanaries(marker, secret)
         peerAnswers(channel, secret)
         bridgeSentinels(marker, secret)
@@ -315,6 +338,7 @@ class TelemetryMockE2ETest : MockE2ETest() {
         // The pipeline's own account, for a run whose records did not all arrive.
         val diagnostics = telemetryDiagnostics()
         println("telemetry: $diagnostics")
+        expectCameraBindFailures(secret, otlp)
         val spans = otlp.spans.filter { it.traceId == traceId }
         val logs = otlp.logs.filter { it.traceId == traceId }
 
@@ -332,8 +356,14 @@ class TelemetryMockE2ETest : MockE2ETest() {
 
         // Publish, and the subscribe of a track the join announced: intent → subscribed → first media.
         val publishes = spans.filter { it.name == "lk.publish" }
-        assertEquals("one publish succeeds, two fail: ${publishes.map { it.attributes }}", 2, publishes.count { it.attributes["lk.outcome"] != "ok" })
-        val published = publishes.single { it.attributes["lk.outcome"] == "ok" }
+        assertEquals("two publishes succeed, two fail: ${publishes.map { it.attributes }}", 2, publishes.count { it.attributes["lk.outcome"] != "ok" })
+        val successful = publishes.filter { it.attributes["lk.outcome"] == "ok" }
+        assertEquals(2, successful.size)
+        val frameWarning = logs.single { it.body?.contains("frame metadata stamping processor") == true }
+        assertEquals("Track has no frame metadata stamping processor.", frameWarning.body)
+        assertEquals(SEVERITY_WARN, frameWarning.severity)
+        assertEquals(successful.single { it.attributes["lk.track_source"] == "SOURCE_CAMERA" }.spanId, frameWarning.spanId)
+        val published = successful.single { it.attributes["lk.track_source"] == "SOURCE_MICROPHONE" }
         assertEquals(TestData.LOCAL_AUDIO_TRACK.sid, published.attributes["lk.track_id"])
         assertEquals("SOURCE_MICROPHONE", published.attributes["lk.track_source"])
         val subscribes = spans.filter { it.name == "lk.subscribe" }.associateBy { it.attributes["lk.track_id"] }
@@ -489,6 +519,7 @@ class TelemetryMockE2ETest : MockE2ETest() {
         assertEquals("the whole call shipped", 0uL, stats.dropped)
 
         expectOptOut(marker, secret)
+        assertFalse("the custom track name never reaches the collector", capture.readText().contains(trackName))
     }
 
     /**
@@ -626,10 +657,7 @@ class TelemetryMockE2ETest : MockE2ETest() {
      * [detail] and this SDK's callback, then [alsoLog], its logger injected as [io.livekit.android.dagger.RTCModule] does.
      */
     private fun upstreamPlayoutError(detail: String, alsoLog: () -> Unit) {
-        val logging = Logging::class.java
-        logging.getDeclaredMethod("injectLoggable", Loggable::class.java, Logging.Severity::class.java).apply { isAccessible = true }
-            .invoke(null, Loggable { message, severity, tag -> onWebRtcLog(message, severity, tag) }, Logging.Severity.LS_VERBOSE)
-        try {
+        withWebRtcLogger(Loggable(::onWebRtcLog)) {
             val reporter = Class.forName("livekit.org.webrtc.audio.WebRtcAudioTrack")
             val app = ApplicationProvider.getApplicationContext<Application>()
             val audio = app.getSystemService(android.content.Context.AUDIO_SERVICE) as android.media.AudioManager
@@ -639,9 +667,75 @@ class TelemetryMockE2ETest : MockE2ETest() {
                 .apply { isAccessible = true }.invoke(track, JavaAudioDeviceModule.AudioTrackStartErrorCode.AUDIO_TRACK_START_EXCEPTION, "$detail start")
             reporter.getDeclaredMethod("reportWebRtcAudioTrackError", String::class.java).apply { isAccessible = true }.invoke(track, detail)
             alsoLog()
+        }
+    }
+
+    private fun withWebRtcLogger(logger: Loggable, block: () -> Unit) {
+        val logging = Logging::class.java
+        logging.getDeclaredMethod("injectLoggable", Loggable::class.java, Logging.Severity::class.java).apply { isAccessible = true }
+            .invoke(null, logger, Logging.Severity.LS_VERBOSE)
+        try {
+            block()
         } finally {
             logging.getDeclaredMethod("deleteInjectedLoggable").apply { isAccessible = true }.invoke(null)
         }
+    }
+
+    /** One off-camera bind failure for each logger configuration, including a callback that throws. */
+    private suspend fun expectCameraBindFailures(secret: String, before: OtlpFile) {
+        val rawBind = IllegalArgumentException("$secret camera")
+        val loggerFailure = IllegalStateException("WebRTC logger failed")
+        val webRtcOnly = mutableListOf<Triple<String, Logging.Severity, String>>()
+        val localLevel = LKLog.loggingLevel
+        val thrownByLogger = try {
+            LKLog.loggingLevel = LoggingLevel.OFF
+            runCatching {
+                withWebRtcLogger(Loggable { message, severity, tag ->
+                    if (severity == Logging.Severity.LS_ERROR) {
+                        webRtcOnly += Triple(tag, severity, message)
+                        throw loggerFailure
+                    }
+                }) { CameraXFailureControl.failOffCameraThread(context, rawBind) {} }
+            }.exceptionOrNull()
+        } finally {
+            LKLog.loggingLevel = localLevel
+        }
+        val bridgedBind = IllegalStateException("$secret bridged camera")
+        val sessionFailure = IllegalArgumentException("session callback failed")
+        val bridgeEnabled = LiveKit.enableWebRTCLogging
+        try {
+            LiveKit.enableWebRTCLogging = true
+            withWebRtcLogger(Loggable(::onWebRtcLog)) {
+                val thrown = assertThrows(IllegalArgumentException::class.java) {
+                    CameraXFailureControl.failOffCameraThread(context, bridgedBind) { throw sessionFailure }
+                }
+                assertSame(sessionFailure, thrown)
+            }
+        } finally {
+            LiveKit.enableWebRTCLogging = bridgeEnabled
+        }
+
+        fun webRtcErrors(file: OtlpFile) = file.logs.count { it.attributes["lk.log.source"] == "webrtc" && it.severity == SEVERITY_ERROR }
+        val otlp = flushed { file -> file.logs.any { it.body == "Failed to open camera: IllegalStateException" } }
+        assertEquals(webRtcErrors(before), webRtcErrors(otlp))
+        assertEquals(listOf(Triple("CameraXSession", Logging.Severity.LS_ERROR, "Error: Failed to open camera: $rawBind")), webRtcOnly)
+        assertSame(loggerFailure, thrownByLogger)
+        val localCamera = synchronized(appLog) { appLog.filter { it.second.contains("$secret bridged camera") } }
+        assertEquals(
+            listOf(
+                LoggingLevel.ERROR to "Failed to open camera $bridgedBind",
+                LoggingLevel.ERROR to "CameraXSession: Error: Failed to open camera: $bridgedBind null",
+            ),
+            localCamera,
+        )
+        for (error in listOf(rawBind, bridgedBind)) {
+            assertEquals(listOf(SEVERITY_ERROR), otlp.logs.filter { it.body == "Failed to open camera: ${error.javaClass.simpleName}" }.map { it.severity })
+        }
+        // A separate public error with the very same tag and text still qualifies.
+        withWebRtcLogger(Loggable(::onWebRtcLog)) {
+            Logging.e("CameraXSession", "Error: Failed to open camera: $bridgedBind")
+        }
+        assertEquals(webRtcErrors(before) + 1, webRtcErrors(flushed { webRtcErrors(it) > webRtcErrors(before) }))
     }
 
     /** Each bridge's threshold and route, in the collector and the app's logger. */
