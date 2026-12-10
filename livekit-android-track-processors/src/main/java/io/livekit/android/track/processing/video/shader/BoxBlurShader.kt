@@ -1,5 +1,5 @@
 /*
- * Copyright 2025 LiveKit, Inc.
+ * Copyright 2025-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -31,16 +31,18 @@ uniform float u_radius;      // blur radius in texels
 out vec4 fragColor;
 
 void main() {
+    // Limit radius to avoid excessive loop cost
+    const int MAX_RADIUS = 16;
+    int radius = clamp(int(u_radius), 0, MAX_RADIUS);
+    if (radius <= 0) {
+        fragColor = texture(u_texture, texCoords);
+        return;
+    }
+
     vec3 sum = vec3(0.0);
     float count = 0.0;
 
-    // Limit radius to avoid excessive loop cost
-    const int MAX_RADIUS = 16;
-    int radius = int(min(float(MAX_RADIUS), u_radius));
-
-    for (int i = -MAX_RADIUS; i <= MAX_RADIUS; ++i) {
-        if (abs(i) > radius) continue;
-
+    for (int i = -radius; i <= radius; ++i) {
         vec2 offset = u_direction * u_texelSize * float(i);
         sum += texture(u_texture, texCoords + offset).rgb;
         count += 1.0;
