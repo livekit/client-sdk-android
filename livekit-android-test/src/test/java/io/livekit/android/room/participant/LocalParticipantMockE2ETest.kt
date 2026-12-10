@@ -1010,6 +1010,26 @@ class LocalParticipantMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(s
             assertEquals(RtpParameters.FecProtectionMode.MINIMUM, fecProtection.mode)
             assertEquals(0.35, fecProtection.protectionFactor, 0.0)
         }
+        // FlexFEC only protects a single stream, so the backup must not fall back to simulcast.
+        assertTrue(transceivers[1].sender.parameters.encodings.size <= 1)
+    }
+
+    @Test
+    fun backupCodecKeepsSimulcastByDefault() = runTest {
+        room.videoTrackPublishDefaults = room.videoTrackPublishDefaults.copy(
+            videoCodec = VideoCodec.VP9.codecName,
+            scalabilityMode = "L3T3",
+            backupCodec = BackupVideoCodec(codec = VideoCodec.VP8.codecName),
+        )
+
+        connect()
+        room.localParticipant.publishVideoTrack(track = createLocalTrack())
+
+        receiveSubscribedQualityUpdate(room.localParticipant.videoTrackPublications.first().first.sid)
+
+        val transceivers = getPublisherPeerConnection().transceivers
+        assertEquals(2, transceivers.size)
+        assertTrue(transceivers[1].sender.parameters.encodings.size > 1)
     }
 
     @Test

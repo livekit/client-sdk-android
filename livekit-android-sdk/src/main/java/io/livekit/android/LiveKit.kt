@@ -65,15 +65,15 @@ object LiveKit {
     var enableWebRTCLogging: Boolean = false
 
     /**
-     * Enables FlexFEC forward error correction for video.
+     * Enables sending FlexFEC forward error correction for published video.
      *
-     * When enabled, connections negotiate `flexfec-03`, which lets subscribed video tracks
-     * receive repair packets from the server, see
-     * [io.livekit.android.room.track.RemoteTrackPublication.setFecProtection].
-     * Video tracks published without simulcast can also send FlexFEC, as chosen by
-     * [io.livekit.android.room.participant.BaseVideoTrackPublishOptions.fecProtection], which is
-     * disabled by default; WebRTC does not protect simulcast tracks with FlexFEC.
+     * When enabled, published video tracks without simulcast offer `flexfec-03` and can send
+     * repair packets to the server, see
+     * [io.livekit.android.room.participant.BaseVideoTrackPublishOptions.fecProtection].
      * Disabled by default.
+     *
+     * Receiving needs no switch: WebRTC always accepts `flexfec-03` on subscribed video tracks, see
+     * [io.livekit.android.room.track.RemoteTrackPublication.setFecProtection].
      *
      * This is a process-wide WebRTC setting, so it must be set before the first [Room] is
      * created or [init] is called; later changes have no effect.

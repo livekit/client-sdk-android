@@ -1009,9 +1009,13 @@ internal constructor(
             LKLog.w { "Server requested different codec than specified backup. server: $videoCodec, specified: ${options.backupCodec?.codec}" }
         }
 
+        val backupCodec = options.backupCodec!!
         val backupOptions = options.copy(
             videoCodec = videoCodec.codecName,
-            videoEncoding = options.backupCodec!!.encoding,
+            videoEncoding = backupCodec.encoding,
+            // An SVC primary leaves simulcast on with a single encoding, so the backup's own
+            // setting is what keeps it to a single stream, which FlexFEC needs.
+            simulcast = options.simulcast && backupCodec.simulcast,
         )
         val backupEncodings = computeVideoEncodings(track.options.isScreencast, track.dimensions, backupOptions)
         return backupOptions to backupEncodings
@@ -1886,6 +1890,7 @@ data class VideoTrackPublishOptions(
             copy(
                 videoCodec = backupCodec!!.codec,
                 videoEncoding = backupCodec.encoding,
+                simulcast = simulcast && backupCodec.simulcast,
             )
         } else {
             null
@@ -1893,6 +1898,12 @@ data class VideoTrackPublishOptions(
     }
 }
 
+/**
+ * A codec published alongside the primary codec for subscribers that cannot decode it.
+ *
+ * @property simulcast whether the backup codec is sent with simulcast layers; it is only used
+ * when the primary publish options also enable simulcast.
+ */
 data class BackupVideoCodec(
     val codec: String = "vp8",
     val encoding: VideoEncoding? = null,
