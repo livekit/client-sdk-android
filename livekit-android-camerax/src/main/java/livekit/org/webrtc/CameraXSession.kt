@@ -27,6 +27,7 @@ import android.hardware.camera2.CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_O
 import android.hardware.camera2.CaptureRequest
 import android.os.Build
 import android.os.Handler
+import android.os.Looper
 import android.util.Range
 import android.util.Size
 import android.view.Surface
@@ -176,43 +177,41 @@ internal constructor(
                     }
                     .build()
 
-                ContextCompat.getMainExecutor(context).execute {
-                    try {
-                        // Preview
-                        val preview = Preview.Builder()
-                            .setResolutionSelector(
-                                ResolutionSelector.Builder()
-                                    .setResolutionStrategy(
-                                        ResolutionStrategy(
-                                            Size(captureFormat?.width ?: width, captureFormat?.height ?: height),
-                                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
-                                        ),
-                                    )
-                                    .build(),
-                            )
-                            .applyCameraSettings()
-                            .build()
-                            .also {
-                                it.setSurfaceProvider(surfaceProvider)
-                            }
-
-                        // Unbind use cases before rebinding
-                        cameraProvider.unbindAll()
-
-                        // Bind use cases to camera
-                        camera = cameraProvider.bindToLifecycle(
-                            lifecycleOwner,
-                            cameraSelector,
-                            preview,
-                            *useCases,
+                executeCameraBind(
+                    executor = { ContextCompat.getMainExecutor(context) },
+                    onFailure = ::failToOpen,
+                ) {
+                    // Preview
+                    val preview = Preview.Builder()
+                        .setResolutionSelector(
+                            ResolutionSelector.Builder()
+                                .setResolutionStrategy(
+                                    ResolutionStrategy(
+                                        Size(captureFormat?.width ?: width, captureFormat?.height ?: height),
+                                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+                                    ),
+                                )
+                                .build(),
                         )
-
-                        cameraThreadHandler.post {
-                            sessionCallback.onDone(this@CameraXSession)
+                        .applyCameraSettings()
+                        .build()
+                        .also {
+                            it.setSurfaceProvider(surfaceProvider)
                         }
-                    } catch (e: Exception) {
-                        // Binding runs on the main thread; the session reports from its camera thread.
-                        cameraThreadHandler.post { failToOpen(e) }
+
+                    // Unbind use cases before rebinding
+                    cameraProvider.unbindAll()
+
+                    // Bind use cases to camera
+                    camera = cameraProvider.bindToLifecycle(
+                        lifecycleOwner,
+                        cameraSelector,
+                        preview,
+                        *useCases,
+                    )
+
+                    cameraThreadHandler.post {
+                        sessionCallback.onDone(this@CameraXSession)
                     }
                 }
             },
@@ -266,7 +265,7 @@ internal constructor(
             surface = null
         }
 
-        ContextCompat.getMainExecutor(context).execute {
+        Handler(Looper.getMainLooper()).post {
             cameraProvider.unbindAll()
             cameraThreadHandler.postAtFrontOfQueue {
                 events.onCameraClosed(this)
@@ -275,19 +274,16 @@ internal constructor(
         }
     }
 
-    /**
-     * Binding the camera threw: the app's logger gets the exception, the session's callbacks its
-     * full text. WebRTC's log bridge exports neither, only where it was logged. A session stopped
-     * meanwhile already cleaned up and has nobody left to tell.
-     */
     private fun failToOpen(e: Exception) {
         LKLog.e(e) { "Failed to open camera" }
-        if (state != SessionState.STOPPED) reportError("Failed to open camera: $e")
+        val notify = Runnable {
+            if (state != SessionState.STOPPED) stopWithError("Failed to open camera: $e")
+        }
+        if (Thread.currentThread() === cameraThreadHandler.looper.thread) notify.run() else cameraThreadHandler.post(notify)
     }
 
-    private fun reportError(error: String) {
+    private fun stopWithError(error: String) {
         checkIsOnCameraThread()
-        Logging.e(TAG, "Error: $error")
         val startFailure = camera == null && state != SessionState.STOPPED
         state = SessionState.STOPPED
         stopInternal()
@@ -319,7 +315,9 @@ internal constructor(
         Logging.d(TAG, "Available preview sizes: $sizes")
         Logging.d(TAG, "Available fps ranges: $framerateRanges")
         if (framerateRanges.isEmpty() || sizes.isEmpty()) {
-            reportError("No supported capture formats.")
+            val error = "No supported capture formats."
+            Logging.e(TAG, "Error: $error")
+            stopWithError(error)
             return
         }
         val bestFpsRange = CameraEnumerationAndroid.getClosestSupportedFramerateRange(framerateRanges, frameRate)
@@ -390,5 +388,20 @@ internal constructor(
 
     internal enum class StabilizationMode {
         OPTICAL, VIDEO, NONE
+    }
+}
+
+internal fun executeCameraBind(executor: () -> Executor, onFailure: (Exception) -> Unit, bind: () -> Unit) {
+    val task = Runnable {
+        try {
+            bind()
+        } catch (e: Exception) {
+            onFailure(e)
+        }
+    }
+    try {
+        executor().execute(task)
+    } catch (e: Exception) {
+        onFailure(e)
     }
 }

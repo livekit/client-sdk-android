@@ -31,7 +31,7 @@ import kotlin.math.min
 abstract class MixerAudioBufferCallback : AudioBufferCallback {
     private val unsupportedFormats = Repeats()
 
-    /** Once per buffer, about 100 times a second: a warning with its count, bounded by [Repeats]. */
+    /** Warn for each unsupported buffer and sample telemetry with [Repeats]. */
     internal fun unsupportedFormat(audioFormat: Int) = unsupportedFormats.log(LoggingLevel.WARN) { "Unsupported audio format: $audioFormat" }
 
     class BufferResponse(
@@ -43,7 +43,9 @@ abstract class MixerAudioBufferCallback : AudioBufferCallback {
          * The capture time stamp in nanoseconds, or null if not available.
          */
         val captureTimeNs: Long? = null,
-    )
+    ) {
+        internal var unsupportedFormatReported = false
+    }
 
     final override fun onBuffer(buffer: ByteBuffer, audioFormat: Int, channelCount: Int, sampleRate: Int, bytesRead: Int, captureTimeNs: Long): Long {
         val response = onBufferRequest(buffer, audioFormat, channelCount, sampleRate, bytesRead, captureTimeNs)
@@ -70,7 +72,7 @@ abstract class MixerAudioBufferCallback : AudioBufferCallback {
                 }
 
                 else -> {
-                    unsupportedFormat(audioFormat)
+                    if (!response.unsupportedFormatReported) unsupportedFormat(audioFormat)
                 }
             }
         }

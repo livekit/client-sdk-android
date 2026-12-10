@@ -456,10 +456,10 @@ internal fun onWebRtcLog(message: String, severity: Logging.Severity, tag: Strin
     if (loggingLevel >= LKLog.loggingLevel) LKLog.logger?.log(loggingLevel, null, "$tag: $message")
 }
 
-/** The audio device module's capture errors: ERROR with the native text locally, the callback (and its code) in telemetry. */
+/** WebRTC logs each failure before invoking these callbacks. Keep the detailed app diagnostic. */
 internal fun audioRecordErrors(capture: MicrophoneCapture) = object : JavaAudioDeviceModule.AudioRecordErrorCallback {
     override fun onWebRtcAudioRecordInitError(errorMessage: String?) {
-        LKLog.e(null, telemetryMessage = "onWebRtcAudioRecordInitError") { "onWebRtcAudioRecordInitError: $errorMessage" }
+        LKLog.appLog(LoggingLevel.ERROR) { "onWebRtcAudioRecordInitError: $errorMessage" }
         capture.failed()
     }
 
@@ -467,12 +467,12 @@ internal fun audioRecordErrors(capture: MicrophoneCapture) = object : JavaAudioD
         errorCode: JavaAudioDeviceModule.AudioRecordStartErrorCode?,
         errorMessage: String?,
     ) {
-        LKLog.e(null, telemetryMessage = "onWebRtcAudioRecordStartError: $errorCode") { "onWebRtcAudioRecordStartError: $errorCode. $errorMessage" }
+        LKLog.appLog(LoggingLevel.ERROR) { "onWebRtcAudioRecordStartError: $errorCode. $errorMessage" }
         capture.failed()
     }
 
     override fun onWebRtcAudioRecordError(errorMessage: String?) {
-        LKLog.e(null, telemetryMessage = "onWebRtcAudioRecordError") { "onWebRtcAudioRecordError: $errorMessage" }
+        LKLog.appLog(LoggingLevel.ERROR) { "onWebRtcAudioRecordError: $errorMessage" }
         capture.failed()
     }
 }
@@ -480,17 +480,17 @@ internal fun audioRecordErrors(capture: MicrophoneCapture) = object : JavaAudioD
 /** The audio device module's playout errors, as [audioRecordErrors]. */
 internal fun audioTrackErrors() = object : JavaAudioDeviceModule.AudioTrackErrorCallback {
     override fun onWebRtcAudioTrackInitError(errorMessage: String?) {
-        LKLog.e(null, telemetryMessage = "onWebRtcAudioTrackInitError") { "onWebRtcAudioTrackInitError: $errorMessage" }
+        LKLog.appLog(LoggingLevel.ERROR) { "onWebRtcAudioTrackInitError: $errorMessage" }
     }
 
     override fun onWebRtcAudioTrackStartError(
         errorCode: JavaAudioDeviceModule.AudioTrackStartErrorCode?,
         errorMessage: String?,
     ) {
-        LKLog.e(null, telemetryMessage = "onWebRtcAudioTrackStartError: $errorCode") { "onWebRtcAudioTrackStartError: $errorCode. $errorMessage" }
+        LKLog.appLog(LoggingLevel.ERROR) { "onWebRtcAudioTrackStartError: $errorCode. $errorMessage" }
     }
 
     override fun onWebRtcAudioTrackError(errorMessage: String?) {
-        LKLog.e(null, telemetryMessage = "onWebRtcAudioTrackError") { "onWebRtcAudioTrackError: $errorMessage" }
+        LKLog.appLog(LoggingLevel.ERROR) { "onWebRtcAudioTrackError: $errorMessage" }
     }
 }

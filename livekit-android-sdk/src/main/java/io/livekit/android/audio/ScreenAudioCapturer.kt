@@ -176,6 +176,7 @@ constructor(
 
                 else -> {
                     unsupportedFormat(audioFormat)
+                    return BufferResponse(recordBuffer).also { it.unsupportedFormatReported = true }
                 }
             }
         }

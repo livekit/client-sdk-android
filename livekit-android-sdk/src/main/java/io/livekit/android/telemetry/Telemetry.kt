@@ -215,8 +215,15 @@ internal object Telemetry {
      * name ships: an exception's message can carry app, server or network text, which stays in
      * the app's logger.
      */
+    @JvmOverloads
     @PublishedApi
-    internal fun log(level: LoggingLevel, t: Throwable?, message: String) {
+    internal fun log(
+        level: LoggingLevel,
+        t: Throwable?,
+        message: String,
+        scope: TelemetryScope? = currentScope.get(),
+        parent: TelemetrySpan? = currentSpan.get(),
+    ) {
         // ponytail: one stack walk per exported warning or error; they are rare by design (see LKLog)
         if (!captures(level)) return
         guarded {
@@ -224,7 +231,7 @@ internal object Telemetry {
                 !frame.className.startsWith(LKLog::class.java.name) && !frame.className.startsWith(Telemetry::class.java.name)
             }
             if (caller?.className?.startsWith(OWN_PACKAGE) == true) return
-            val span = currentSpan.get()?.takeIf { !it.isEnded() }
+            val span = parent?.takeIf { !it.isEnded() }
             val record = LogRecord(
                 severity = if (level == LoggingLevel.WARN) Severity.WARN else Severity.ERROR,
                 source = LogSource.SDK,
@@ -235,7 +242,6 @@ internal object Telemetry {
                 line = caller?.lineNumber?.takeIf { it > 0 }?.toUInt(),
                 spanId = span?.context()?.spanId,
             )
-            val scope = currentScope.get()
             if (span == null && scope != null) scope.log(record) else telemetryLog(record)
         }
     }

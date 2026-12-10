@@ -27,6 +27,8 @@ import io.livekit.android.room.datastream.outgoing.useStreamSender
 import io.livekit.android.room.participant.Participant.Identity
 import io.livekit.android.rpc.RpcError
 import io.livekit.android.util.LKLog
+import io.livekit.android.util.LoggingLevel
+import io.livekit.android.util.Repeats
 import io.livekit.android.util.byteLength
 import io.livekit.android.util.rethrowIfCancellationSignal
 import kotlinx.coroutines.CompletableDeferred
@@ -82,12 +84,16 @@ class RpcClientManager @Inject constructor(
         ),
     )
 
-    /** An ack or response no pending request takes: debug for a settled request of ours, else an error. */
-    private fun unexpected(requestId: String, what: String) {
+    private val unexpectedAcks = Repeats()
+    private val unexpectedResponses = Repeats()
+    private val unexpectedErrors = Repeats()
+
+    private fun unexpected(requestId: String, what: String, repeats: Repeats) {
+        val message = { "$what received for unexpected RPC request, id = $requestId" }
         if (requestId in settled) {
-            LKLog.d { "$what received for an RPC request that already settled, id = $requestId" }
+            LKLog.appLog(LoggingLevel.ERROR, message = message)
         } else {
-            LKLog.e(null, telemetryMessage = "$what received for an unexpected RPC request") { "$what received for unexpected RPC request, id = $requestId" }
+            repeats.log(LoggingLevel.ERROR, "$what received for an unexpected RPC request", engine.telemetryScope, message)
         }
     }
 
@@ -256,7 +262,7 @@ class RpcClientManager @Inject constructor(
         if (handler != null) {
             handler.onResolve()
         } else {
-            unexpected(requestId, "Ack")
+            unexpected(requestId, "Ack", unexpectedAcks)
         }
     }
 
@@ -265,7 +271,7 @@ class RpcClientManager @Inject constructor(
         if (handler != null) {
             handler.onResolve(payload, null)
         } else {
-            unexpected(requestId, "Response")
+            unexpected(requestId, "Response", unexpectedResponses)
         }
     }
 
@@ -274,7 +280,7 @@ class RpcClientManager @Inject constructor(
         if (handler != null) {
             handler.onResolve(null, error)
         } else {
-            unexpected(requestId, "Error response")
+            unexpected(requestId, "Error response", unexpectedErrors)
         }
     }
 

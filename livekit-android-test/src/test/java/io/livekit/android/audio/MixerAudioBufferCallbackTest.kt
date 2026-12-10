@@ -26,9 +26,8 @@ import java.nio.ByteOrder
 
 class MixerAudioBufferCallbackTest {
 
-    /** 100 buffers in an unsupported format: the 1st, 2nd, 4th … 64th warn with their count, the rest are debug. */
     @Test
-    fun anUnsupportedFormatWarnsAtEachDoubling() {
+    fun anUnsupportedFormatKeepsItsAppWarningOnEveryBuffer() {
         val logged = mutableListOf<Pair<LoggingLevel, String>>()
         val logger = LKLog.logger
         val level = LKLog.loggingLevel
@@ -48,11 +47,7 @@ class MixerAudioBufferCallbackTest {
             LKLog.logger = logger
             LKLog.loggingLevel = level
         }
-        assertEquals(
-            listOf(1, 2, 4, 8, 16, 32, 64).map { "Unsupported audio format: 77 (occurrence $it)" },
-            logged.filter { it.first == LoggingLevel.WARN }.map { it.second },
-        )
-        assertEquals(93, logged.count { it.first == LoggingLevel.DEBUG && it.second == "Unsupported audio format: 77" })
+        assertEquals(List(100) { LoggingLevel.WARN to "Unsupported audio format: 77" }, logged)
     }
 
     @Test

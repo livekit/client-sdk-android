@@ -28,8 +28,10 @@ import io.livekit.android.room.participant.RpcHandler
 import io.livekit.android.room.participant.RpcInvocationData
 import io.livekit.android.rpc.RpcError
 import io.livekit.android.util.LKLog
+import io.livekit.android.util.LoggingLevel
 import io.livekit.android.util.byteLength
 import io.livekit.android.util.rethrowIfCancellationSignal
+import kotlinx.coroutines.CancellationException
 import livekit.LivekitModels
 import livekit.LivekitModels.DataPacket
 import java.util.Collections
@@ -306,8 +308,10 @@ class RpcServerManager @Inject constructor(
                     attributes = mapOf(RpcRequestAttrs.REQUEST_ID to requestId),
                 ),
             )
+        } catch (e: CancellationException) {
+            LKLog.appLog(LoggingLevel.WARN, e) { "Error sending v2 response stream for $requestId" }
+            throw e
         } catch (e: Throwable) {
-            e.rethrowIfCancellationSignal() // a cancelled caller is not a failed send
             return Result.failure(e)
         }
         return useStreamSender(sender) {

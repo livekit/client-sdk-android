@@ -28,6 +28,7 @@ import io.livekit.android.track.processing.video.shader.createBoxBlurShader
 import io.livekit.android.track.processing.video.shader.createCompsiteShader
 import io.livekit.android.track.processing.video.shader.createResampler
 import io.livekit.android.util.LKLog
+import io.livekit.android.util.LoggingLevel
 import livekit.org.webrtc.GlTextureFrameBuffer
 import livekit.org.webrtc.GlUtil
 import livekit.org.webrtc.RendererCommon
@@ -89,15 +90,23 @@ class VirtualBackgroundTransformer(
     lateinit var finalMaskFrameBuffers: List<GlTextureFrameBuffer>
 
     var initialized = false
+    private var reportedShaderFailure = false
 
     fun initialize() {
-        LKLog.d { "initialize shaders" }
+        appError("initialize shaders")
         try {
             initializeShaders()
         } catch (e: RuntimeException) {
-            LKLog.e(e) { "Failed to initialize the virtual background shaders" }
+            val message = "Failed to initialize the virtual background shaders"
+            if (reportedShaderFailure) {
+                appError(message, e)
+            } else {
+                reportedShaderFailure = true
+                LKLog.e(e) { message }
+            }
             throw e
         }
+        reportedShaderFailure = false
         initialized = true
     }
 
@@ -132,6 +141,7 @@ class VirtualBackgroundTransformer(
         viewportWidth: Int,
         viewportHeight: Int,
     ) {
+        appError("drawOes")
         if (!initialized) {
             initialize()
         }
@@ -289,4 +299,8 @@ class VirtualBackgroundTransformer(
     private fun checkNoError(message: String) {
         GlUtil.checkNoGLES2Error("$TAG.$message")
     }
+}
+
+private fun appError(message: String, e: Throwable? = null) {
+    if (LoggingLevel.ERROR >= LKLog.loggingLevel) LKLog.logger?.log(LoggingLevel.ERROR, e, message)
 }

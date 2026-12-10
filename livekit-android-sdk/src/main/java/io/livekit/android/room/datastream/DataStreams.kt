@@ -30,6 +30,7 @@ import io.livekit.android.room.datastream.outgoing.DataChunker
 import io.livekit.android.room.datastream.outgoing.StreamDestination
 import io.livekit.android.room.datastream.outgoing.TextStreamSender
 import io.livekit.android.room.participant.Participant
+import io.livekit.android.telemetry.Telemetry
 import io.livekit.android.util.LKLog
 import io.livekit.android.util.LoggingLevel
 import io.livekit.android.util.Repeats
@@ -40,6 +41,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
@@ -155,7 +157,8 @@ internal constructor(
     private val byteStreamHandlers = Collections.synchronizedMap(mutableMapOf<String, ByteStreamHandler>())
 
     /** Once per stream, so per transcription segment for an app without that handler: bounded. */
-    private val unhandledStreams = Repeats()
+    private val unhandledTextStreams = Repeats()
+    private val unhandledByteStreams = Repeats()
 
     private val ffiLock = Any()
     private var outgoing: FfiOutgoingDataStreamManager? = null
@@ -513,7 +516,7 @@ internal constructor(
             val info = ffiInfo.toSdk(ffiInfo.encryptionType.toSdk())
             val handler = textStreamHandlers[info.topic]
             if (handler == null) {
-                unhandledStreams.log(LoggingLevel.WARN, telemetryMessage = "Received a text stream with no handler for its topic") {
+                unhandledTextStreams.log(LoggingLevel.WARN, "Received a text stream with no handler for its topic", engine.telemetryScope) {
                     "Received text stream for topic \"${info.topic}\", but no handler was found. Ignoring. " +
                         "(stream ${info.id} from $identity)"
                 }
@@ -533,7 +536,7 @@ internal constructor(
             val info = ffiInfo.toSdk(ffiInfo.encryptionType.toSdk())
             val handler = byteStreamHandlers[info.topic]
             if (handler == null) {
-                unhandledStreams.log(LoggingLevel.WARN, telemetryMessage = "Received a byte stream with no handler for its topic") {
+                unhandledByteStreams.log(LoggingLevel.WARN, "Received a byte stream with no handler for its topic", engine.telemetryScope) {
                     "Received byte stream for topic \"${info.topic}\", but no handler was found. Ignoring. " +
                         "(stream ${info.id} from $identity)"
                 }
@@ -586,7 +589,7 @@ internal constructor(
      * let one of them stall the core's runtime thread and with it every other incoming stream.
      */
     private fun deliver(block: () -> Unit) {
-        coroutineScope.launch {
+        coroutineScope.launch(Telemetry.currentScope.asContextElement(engine.telemetryScope)) {
             try {
                 block()
             } catch (e: Exception) {

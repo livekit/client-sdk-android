@@ -24,6 +24,7 @@ import io.livekit.android.util.LoggingLevel.OFF
 import io.livekit.android.util.LoggingLevel.VERBOSE
 import io.livekit.android.util.LoggingLevel.WARN
 import io.livekit.android.util.LoggingLevel.WTF
+import io.livekit.ffi.TelemetryScope
 import java.util.concurrent.atomic.AtomicLong
 
 /*
@@ -122,10 +123,12 @@ class LKLog {
             log(ERROR, t, telemetryMessage, message)
 
         internal inline fun log(loggingLevel: LoggingLevel, t: Throwable?, telemetryMessage: String, crossinline message: () -> String) {
-            if (loggingLevel >= LKLog.loggingLevel) {
-                logger?.log(loggingLevel, t, message())
-            }
+            appLog(loggingLevel, t, message)
             Telemetry.log(loggingLevel, null, telemetryMessage)
+        }
+
+        internal inline fun appLog(level: LoggingLevel, t: Throwable? = null, message: () -> String) {
+            if (level >= loggingLevel) logger?.log(level, t, message())
         }
 
         /** @suppress */
@@ -143,24 +146,14 @@ class LKLog {
     }
 }
 
-/**
- * A failure that can repeat at a high rate (once per audio buffer, per data packet): its 1st, 2nd,
- * 4th, 8th… occurrence keeps its level and says how many so far, the others log at debug. The
- * first failure and its count stay visible at their level, in at most log2(n) records.
- */
+/** Keeps every app diagnostic at its original level and exports counts at powers of two. */
 internal class Repeats {
     private val count = AtomicLong()
 
-    /** This occurrence's count when it keeps its level, else null. */
-    fun keep(): Long? = count.incrementAndGet().takeIf { it and (it - 1) == 0L }
-
-    /** [message] at [level] when [keep] says so, else at debug; telemetry gets [telemetryMessage] when set, see [LKLog.w]. */
-    inline fun log(level: LoggingLevel, telemetryMessage: String? = null, crossinline message: () -> String) {
-        val n = keep()
-        when {
-            n == null -> LKLog.log(LoggingLevel.DEBUG) { message() }
-            telemetryMessage == null -> LKLog.log(level) { "${message()} (occurrence $n)" }
-            else -> LKLog.log(level, null, "$telemetryMessage (occurrence $n)") { "${message()} (occurrence $n)" }
-        }
+    inline fun log(level: LoggingLevel, telemetryMessage: String? = null, scope: TelemetryScope? = Telemetry.currentScope.get(), message: () -> String) {
+        LKLog.appLog(level, message = message)
+        if (!Telemetry.captures(level)) return
+        val n = count.incrementAndGet()
+        if (n and (n - 1) == 0L) Telemetry.log(level, null, "${telemetryMessage ?: message()} (occurrence $n)", scope, parent = null)
     }
 }

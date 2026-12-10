@@ -89,6 +89,7 @@ import livekit.LivekitModels
 import livekit.LivekitModels.DataStream
 import livekit.LivekitRtc
 import livekit.org.webrtc.AudioTrack
+import livekit.org.webrtc.IceCandidate
 import livekit.org.webrtc.Loggable
 import livekit.org.webrtc.Logging
 import livekit.org.webrtc.RTCStats
@@ -281,10 +282,19 @@ class TelemetryMockE2ETest : MockE2ETest() {
         val channel = openIncomingDataChannel()
         channel.simulateBufferReceived(TestData.DATA_PACKET_RPC_REQUEST.toDataChannelBuffer())
         testScheduler.advanceUntilIdle()
-        appTextCanaries(marker, secret)
+        val agent = TestData.REMOTE_PARTICIPANT.toBuilder()
+            .putAttributes("lk.agent.inputs", "[\"$secret agent-value\"]")
+            .putAttributes("lk.agent.outputs", "[\"$secret agent-value\"]")
+            .putAttributes("lk.agent.state", "$secret agent-value")
+        val update = LivekitRtc.SignalResponse.newBuilder().setUpdate(LivekitRtc.ParticipantUpdate.newBuilder().addParticipants(agent)).build()
+        repeat(5) {
+            simulateMessageFromServer(update)
+            testScheduler.runCurrent()
+        }
+        val refusedTraces = appTextCanaries(marker, secret)
         peerAnswers(channel, secret)
         bridgeSentinels(marker, secret)
-        // Once per buffer: the first, its count and the doublings keep their level.
+        // The app sees every unsupported buffer. Telemetry counts them at powers of two.
         val mixer = object : MixerAudioBufferCallback() {
             override fun onBufferRequest(originalBuffer: ByteBuffer, audioFormat: Int, channelCount: Int, sampleRate: Int, bytesRead: Int, captureTimeNs: Long) =
                 BufferResponse(ByteBuffer.allocate(bytesRead))
@@ -298,6 +308,8 @@ class TelemetryMockE2ETest : MockE2ETest() {
         room.emitTelemetryEvent("e2e.checkpoint", mapOf("e2e.marker" to marker))
 
         room.disconnect()
+        component.rtcEngine().onTrickle(IceCandidate("0", 0, secret), LivekitRtc.SignalTarget.SUBSCRIBER)
+        assertEquals(listOf(LoggingLevel.WARN), synchronized(appLog) { appLog.filter { "received candidate for SUBSCRIBER when" in it.second }.map { it.first } })
         // The device state is pushed from the instrument's own dispatcher: wait until it has shipped.
         val otlp = flushed { file -> file.logs.any { it.eventName == "lk.device.thermal.changed" } }
         // The pipeline's own account, for a run whose records did not all arrive.
@@ -401,7 +413,7 @@ class TelemetryMockE2ETest : MockE2ETest() {
             "$marker throwable: IllegalStateException",
             "Failed to create AudioRecord for screen share audio capture",
             "Websocket failure",
-            "failed to validate connection: SocketTimeoutException",
+            "Failed to validate connection",
             "Ignoring a region url that could not be parsed",
         )
         for (body in fixed) {
@@ -423,17 +435,36 @@ class TelemetryMockE2ETest : MockE2ETest() {
         // The reconnect's network error: the websocket's error, then the reconnect's warning with its cause.
         assertEquals(setOf(LoggingLevel.ERROR, LoggingLevel.WARN), appLevels("$secret reconnect"))
         fun severities(body: String) = otlp.logs.filter { it.body == body }.map { it.severity }
-        assertEquals("a response by packet and by data stream", listOf(SEVERITY_ERROR, SEVERITY_ERROR), severities("Response received for an unexpected RPC request"))
-        assertEquals(listOf(SEVERITY_ERROR), severities("Ack received for an unexpected RPC request"))
+        for (n in 1..2) assertEquals(listOf(SEVERITY_ERROR), severities("Response received for an unexpected RPC request (occurrence $n)"))
+        assertEquals(listOf(SEVERITY_ERROR), severities("Ack received for an unexpected RPC request (occurrence 1)"))
+        assertEquals(List(15) { LoggingLevel.ERROR }, synchronized(appLog) { appLog.filter { "$secret agent-value" in it.second }.map { it.first } })
+        for (kind in listOf("input", "output", "sdk state")) {
+            val unknown = otlp.logs.filter { it.body?.startsWith("Unknown agent $kind value") == true }.sortedBy { it.timeNs }
+            assertEquals(
+                listOf(1, 2, 4).map { Triple(traceId, SEVERITY_ERROR, "Unknown agent $kind value (occurrence $it)") },
+                unknown.map { Triple(it.traceId, it.severity, it.body) }
+            )
+        }
+        val peerDiagnostics = otlp.logs.filter { it.body?.contains("unexpected RPC request") == true || it.body?.contains("no handler for its topic") == true }
+        assertEquals(List(5) { traceId }, peerDiagnostics.map { it.traceId })
+        assertEquals(listOf(SEVERITY_WARN), severities("Received a byte stream with no handler for its topic (occurrence 1)"))
         assertEquals(listOf(SEVERITY_WARN), severities("Received a text stream with no handler for its topic (occurrence 1)"))
-        assertTrue("websocket failures: ${severities("Websocket failure")}", severities("Websocket failure").let { it.size >= 3 && it.all { s -> s == SEVERITY_ERROR } })
-        assertEquals(listOf(SEVERITY_WARN), otlp.logs.filter { it.body?.startsWith("Error during reconnection.") == true }.map { it.severity })
+        val failures = otlp.logs.filter { it.body == "Websocket failure" }
+        assertEquals(List(3) { SEVERITY_ERROR }, failures.map { it.severity })
+        assertEquals((refusedTraces + traceId).sorted(), failures.map { it.traceId }.sorted())
+        assertEquals(listOf(SEVERITY_ERROR), otlp.logs.filter { it.traceId == refusedTraces.first() && it.body == "Failed to validate connection" }.map { it.severity })
+        assertEquals(emptyList<Int>(), otlp.logs.filter { it.body?.startsWith("Error during reconnection.") == true }.map { it.severity })
         assertEquals(listOf(SEVERITY_WARN), severities("Record audio permissions not granted, microphone recording will not be used."))
         val doublings = listOf(1, 2, 4, 8, 16, 32, 64)
-        assertEquals(doublings.map { SEVERITY_WARN }, doublings.flatMap { severities("Unsupported audio format: $UNSUPPORTED_FORMAT (occurrence $it)") })
+        val unsupported = otlp.logs.filter { it.body?.startsWith("Unsupported audio format: $UNSUPPORTED_FORMAT") == true }
         assertEquals(
-            "the app's logger: the same doublings",
-            doublings.size,
+            doublings.map { "Unsupported audio format: $UNSUPPORTED_FORMAT (occurrence $it)" to SEVERITY_WARN },
+            unsupported.sortedBy { it.timeNs }.map { it.body to it.severity }
+        )
+        assertTrue(otlp.logs.none { it.body?.contains("candidate", ignoreCase = true) == true && it.body.contains("SUBSCRIBER") })
+        assertEquals(
+            "the app sees every unsupported buffer at WARN",
+            100,
             synchronized(appLog) { appLog.count { it.first == LoggingLevel.WARN && "Unsupported audio format" in it.second } }
         )
         expectBridges(otlp, marker, secret, process.traceId)
@@ -465,7 +496,7 @@ class TelemetryMockE2ETest : MockE2ETest() {
      * [secret]: an exception's message, an app's screen-audio configurator, a refused websocket
      * handshake's error and status, and a region url that does not parse.
      */
-    private suspend fun TestScope.appTextCanaries(marker: String, secret: String) {
+    private suspend fun TestScope.appTextCanaries(marker: String, secret: String): List<String> {
         LKLog.w(IllegalStateException("$secret throwable")) { "$marker throwable" }
 
         val projection = mock(MediaProjection::class.java) { call ->
@@ -482,13 +513,14 @@ class TelemetryMockE2ETest : MockE2ETest() {
         // Other Rooms (their own traces), refused at the handshake. Network text names addresses:
         // synthetic ones here, as a device's LAN address and port would appear.
         val address = "/198.51.100.7 (port 4371) from /192.0.2.16 (port 60704)"
-        refusedHandshake(secret) { throw SocketTimeoutException("$secret validation failed to connect to $address") }
-        refusedHandshake(secret) { request ->
+        val validationFailed = refusedHandshake(secret) { throw SocketTimeoutException("$secret validation failed to connect to $address") }
+        val validationAnswered = refusedHandshake(secret) { request ->
             Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(401).message("")
                 .body("$secret body 198.51.100.7:4371".toResponseBody()).build()
         }
 
         assertFalse(isTrustedRegionUrl("https://region host/$secret region"))
+        return listOf(validationFailed, validationAnswered)
     }
 
     /**
@@ -501,12 +533,22 @@ class TelemetryMockE2ETest : MockE2ETest() {
             LivekitModels.DataPacket.newBuilder().setParticipantIdentity(TestData.REMOTE_PARTICIPANT.identity).apply(build).build().toDataChannelBuffer()
         channel.simulateBufferReceived(packet { rpcResponse = LivekitModels.RpcResponse.newBuilder().setRequestId("$secret rpcid").setPayload("x").build() })
         channel.simulateBufferReceived(packet { rpcAck = LivekitModels.RpcAck.newBuilder().setRequestId("$secret ackid").build() })
-        for ((topic, attributes) in listOf(RPC_RESPONSE_DATA_STREAM_TOPIC to mapOf(RpcRequestAttrs.REQUEST_ID to "$secret streamid"), "$secret topic" to emptyMap())) {
+        for ((topic, attributes) in listOf(
+            RPC_RESPONSE_DATA_STREAM_TOPIC to mapOf(RpcRequestAttrs.REQUEST_ID to "$secret streamid"),
+            "$secret topic" to emptyMap(),
+            "$secret byte-topic" to emptyMap()
+        )) {
             val id = UUID.randomUUID().toString()
             channel.simulateBufferReceived(
                 packet {
                     streamHeader = DataStream.Header.newBuilder().setStreamId(id).setTopic(topic).putAllAttributes(attributes)
-                        .setTextHeader(DataStream.TextHeader.newBuilder().setOperationType(DataStream.OperationType.CREATE)).build()
+                        .apply {
+                            if (topic == "$secret byte-topic") {
+                                setByteHeader(DataStream.ByteHeader.getDefaultInstance())
+                            } else {
+                                setTextHeader(DataStream.TextHeader.newBuilder().setOperationType(DataStream.OperationType.CREATE))
+                            }
+                        }.build()
                 },
             )
             channel.simulateBufferReceived(packet { streamChunk = DataStream.Chunk.newBuilder().setStreamId(id).setChunkIndex(0).setContent(ByteString.copyFromUtf8("x")).build() })
@@ -514,11 +556,11 @@ class TelemetryMockE2ETest : MockE2ETest() {
         }
         // Streams cross into the Rust core and back on its threads.
         awaitCondition(10_000, "the data streams' warnings") {
-            synchronized(appLog) { listOf("streamid", "topic").all { d -> appLog.any { "$secret $d" in it.second } } }
+            synchronized(appLog) { listOf("streamid", "topic", "byte-topic").all { d -> appLog.any { "$secret $d" in it.second } } }
         }
 
         // This client's own call, answered before its ack: that ack, and a repeated response, are
-        // late answers to a settled request, not unexpected ones (debug: neither logger nor export).
+        // late answers to a settled request. The app still sees them at ERROR.
         val publisher = (component.rtcEngine().getPublisherPeerConnection() as MockPeerConnection)
             .dataChannels[RTCEngine.RELIABLE_DATA_CHANNEL_LABEL] as MockDataChannel
         val sent = publisher.sentBuffers.size
@@ -533,7 +575,11 @@ class TelemetryMockE2ETest : MockE2ETest() {
         channel.simulateBufferReceived(packet { rpcAck = LivekitModels.RpcAck.newBuilder().setRequestId(id).build() })
         channel.simulateBufferReceived(packet { rpcResponse = LivekitModels.RpcResponse.newBuilder().setRequestId(id).setPayload("y").build() })
         testScheduler.advanceUntilIdle()
-        assertEquals("late answers stay below the app's level", emptyList<String>(), synchronized(appLog) { appLog.filter { id in it.second }.map { it.second } })
+        channel.simulateBufferReceived(
+            packet { rpcResponse = LivekitModels.RpcResponse.newBuilder().setRequestId(id).setError(LivekitModels.RpcError.getDefaultInstance()).build() }
+        )
+        testScheduler.advanceUntilIdle()
+        assertEquals(List(3) { LoggingLevel.ERROR }, synchronized(appLog) { appLog.filter { id in it.second }.map { it.first } })
     }
 
     /**
@@ -563,7 +609,6 @@ class TelemetryMockE2ETest : MockE2ETest() {
         } finally {
             LKLog.loggingLevel = console
         }
-        audioTrackErrors().onWebRtcAudioTrackStartError(JavaAudioDeviceModule.AudioTrackStartErrorCode.AUDIO_TRACK_START_EXCEPTION, "$secret adm start")
         // WebRTC's own playout reporter: it logs the platform text through WebRTC's logger, then
         // calls the module's callback. Both reach the bridges as on a device.
         upstreamPlayoutError("$secret adm runtime 198.51.100.7") {
@@ -590,6 +635,8 @@ class TelemetryMockE2ETest : MockE2ETest() {
             val audio = app.getSystemService(android.content.Context.AUDIO_SERVICE) as android.media.AudioManager
             val track = reporter.declaredConstructors.single { it.parameterCount == 8 }.apply { isAccessible = true }
                 .newInstance(app, audio, null, audioTrackErrors(), null, null, false, false)
+            reporter.getDeclaredMethod("reportWebRtcAudioTrackStartError", JavaAudioDeviceModule.AudioTrackStartErrorCode::class.java, String::class.java)
+                .apply { isAccessible = true }.invoke(track, JavaAudioDeviceModule.AudioTrackStartErrorCode.AUDIO_TRACK_START_EXCEPTION, "$detail start")
             reporter.getDeclaredMethod("reportWebRtcAudioTrackError", String::class.java).apply { isAccessible = true }.invoke(track, detail)
             alsoLog()
         } finally {
@@ -600,11 +647,11 @@ class TelemetryMockE2ETest : MockE2ETest() {
     /** Each bridge's threshold and route, in the collector and the app's logger. */
     private fun expectBridges(otlp: OtlpFile, marker: String, secret: String, processTrace: String) {
         fun exported(body: String) = otlp.logs.filter { it.body == body }
-        // A native line, a Java reporter's, the playout reporter's and an app's Logging.e: one fixed record each.
+        // A native line, a Java reporter, two playout failures and an app's Logging.e.
         val webRtc = otlp.logs.filter { it.attributes["lk.log.source"] == "webrtc" }
         assertEquals(
             "WebRTC's errors: ERROR on the process trace",
-            List(4) { Triple(SEVERITY_ERROR, processTrace, Telemetry.WEBRTC_ERROR) },
+            List(5) { Triple(SEVERITY_ERROR, processTrace, Telemetry.WEBRTC_ERROR) },
             webRtc.map { Triple(it.severity, it.traceId, it.body) }
         )
         assertEquals("never a WebRTC tag or site", emptyList<String>(), webRtc.mapNotNull { it.attributes["lk.log.logger"] ?: it.attributes["code.file.path"] })
@@ -616,14 +663,14 @@ class TelemetryMockE2ETest : MockE2ETest() {
         fun app(text: String) = synchronized(appLog) { appLog.filter { text in it.second }.map { it.first } }
         assertEquals("WebRTC's console logging off", emptyList<LoggingLevel>(), app("$marker webrtc-error") + app("$marker webrtc-warning"))
         // The upstream reporter's full text: the app's logger at ERROR, through the module's callback.
-        assertEquals(listOf(LoggingLevel.ERROR), app("$secret adm runtime"))
+        assertEquals(listOf(LoggingLevel.ERROR), app("onWebRtcAudioTrackError: $secret adm runtime"))
         assertEquals("WebRTC's console logging on", listOf(LoggingLevel.WARN), app("$marker webrtc-console"))
         assertEquals("below the app's level", emptyList<LoggingLevel>(), app("$marker sdk-info") + app("$marker sdk-console-off"))
         // The audio device module and SDP parser: their level, the native or peer text only locally.
         assertEquals(listOf(LoggingLevel.ERROR, LoggingLevel.ERROR), app("$secret adm"))
         assertTrue("the reporter's address never exported", otlp.logs.none { it.body?.contains("198.51.100.7") == true })
-        assertEquals(listOf(SEVERITY_ERROR), exported("onWebRtcAudioTrackStartError: AUDIO_TRACK_START_EXCEPTION").map { it.severity })
-        assertEquals(listOf(SEVERITY_ERROR), exported("onWebRtcAudioTrackError").map { it.severity })
+        assertEquals(emptyList<Int>(), exported("onWebRtcAudioTrackStartError: AUDIO_TRACK_START_EXCEPTION").map { it.severity })
+        assertEquals(emptyList<Int>(), exported("onWebRtcAudioTrackError").map { it.severity })
         assertEquals(
             "the rejected attributes, at WARN in the app's logger",
             listOf(LoggingLevel.WARN, LoggingLevel.WARN, LoggingLevel.WARN),
@@ -638,9 +685,10 @@ class TelemetryMockE2ETest : MockE2ETest() {
     }
 
     /** A Room of its own whose websocket handshake the server refuses, while the validation request gets [validation]. */
-    private suspend fun TestScope.refusedHandshake(secret: String, validation: (Request) -> Response) {
+    private suspend fun TestScope.refusedHandshake(secret: String, validation: (Request) -> Response): String {
         val other = DaggerTestLiveKitComponent.factory().create(context, TestCoroutinesModule(coroutineRule.dispatcher))
         val otherRoom = other.roomFactory().create(context)
+        val trace = checkNotNull(otherRoom.telemetryScope).traceId()
         TestWebModule.answer = validation
         try {
             val attempt = launch { runCatching { otherRoom.connect(TestData.EXAMPLE_URL, "token") } }
@@ -648,8 +696,13 @@ class TelemetryMockE2ETest : MockE2ETest() {
             testScheduler.runCurrent()
             val ws = other.websocketFactory()
             val refused = Response.Builder().request(ws.request).code(403).protocol(Protocol.HTTP_1_1).message("$secret status 198.51.100.7").build()
-            ws.listener.onFailure(ws.ws, IOException("$secret websocket failed to connect to /198.51.100.7:4371"), refused)
+            val error = IOException("$secret websocket failed to connect to /198.51.100.7:4371")
+            ws.listener.onFailure(ws.ws, error, refused)
+            val actual = synchronized(appLog) { appLog.last { it.second.contains(error.toString()) } }
+            assertEquals(LoggingLevel.ERROR, actual.first)
+            assertTrue(actual.second == "websocket failure: $refused $error" || actual.second == "websocket failure: $secret body 198.51.100.7:4371 $error")
             attempt.join()
+            return trace
         } finally {
             TestWebModule.answer = null
         }

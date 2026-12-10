@@ -458,7 +458,8 @@ constructor(
             return
         }
         // Its caller cancelled this attempt: the app's logger still gets its errors, telemetry does not.
-        val callerCancelled = callbackAttempt.get()?.let { it === cancelledAttempt } == true
+        val failureAttempt = callbackAttempt.get() ?: attempt
+        val failureSpan = failureAttempt.span
         var reason: String? = null
         // The validate endpoint explains a rejected handshake; its status wins over the
         // handshake's when it answers with an error.
@@ -484,7 +485,10 @@ constructor(
                 body?.close()
             }
         } catch (e: Throwable) {
-            if (callerCancelled) appError(e, "failed to validate connection") else LKLog.e(e) { "failed to validate connection" }
+            LKLog.appLog(LoggingLevel.ERROR, e) { "failed to validate connection" }
+            if (failureAttempt !== cancelledAttempt && failureAttempt === attempt) {
+                Telemetry.log(LoggingLevel.ERROR, null, "Failed to validate connection", telemetryScope, failureSpan)
+            }
         }
 
         val wasConnected = isConnected
@@ -495,14 +499,15 @@ constructor(
         val joinCont = joinContinuation
         joinContinuation = null
 
-        // Not the response itself: its URL carries the join request, SDP included.
-        val failure = if (reason != null) "websocket failure: $reason" else "websocket failure: ${response?.code} ${response?.message}"
-        if (callerCancelled) appError(t, failure) else LKLog.e(t, telemetryMessage = "Websocket failure") { failure }
+        LKLog.appLog(LoggingLevel.ERROR, t) { "websocket failure: ${reason ?: response}" }
+        if (failureAttempt !== cancelledAttempt && failureAttempt === attempt) {
+            Telemetry.log(LoggingLevel.ERROR, null, "Websocket failure", telemetryScope, failureSpan)
+        }
 
         if (joinCont != null) {
             // The caller of join/reconnect receives the error through the continuation and decides
             // whether to retry or report it, so the listener is not notified here.
-            joinCont.resumeWithException(RoomException.ConnectException(reason ?: t.localizedMessage, t, statusCode))
+            joinCont.resumeWithException(RoomException.ConnectException(reason ?: t.localizedMessage, t, statusCode).also { it.fromWebSocketFailure = true })
         } else {
             listener?.onError(if (reason != null) Exception(reason) else t)
         }
@@ -518,11 +523,6 @@ constructor(
                 code = response?.code ?: CLOSE_REASON_WEBSOCKET_FAILURE,
             )
         }
-    }
-
-    /** An error for the app's logger only, as [LKLog.e] logs it there. */
-    private fun appError(t: Throwable?, message: String) {
-        if (LoggingLevel.ERROR >= LKLog.loggingLevel) LKLog.logger?.log(LoggingLevel.ERROR, t, message)
     }
 
     private fun handleWebSocketClose(reason: String, code: Int) {

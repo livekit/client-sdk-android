@@ -2075,7 +2075,9 @@ sealed class RoomException(message: String? = null, cause: Throwable? = null) :
      * failure did not come with an HTTP response, such as a network error.
      */
     class ConnectException(message: String? = null, cause: Throwable? = null, val statusCode: Int? = null) :
-        RoomException(message, cause)
+        RoomException(message, cause) {
+        internal var fromWebSocketFailure = false
+    }
 }
 
 internal fun unpackStreamId(packed: String): Pair<String, String?> {

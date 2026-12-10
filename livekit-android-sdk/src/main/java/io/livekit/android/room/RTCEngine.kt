@@ -291,6 +291,9 @@ internal constructor(
 
     private var isSubscriberPrimary = false
 
+    private val nonValidPayloads = Repeats()
+    private val missingIceTransports = Repeats()
+
     @Volatile
     private var isClosed = true
 
@@ -854,7 +857,7 @@ internal constructor(
                         joinImpl(url!!, token, connectOptions, lastRoomOptions ?: RoomOptions())
                     } catch (e: Exception) {
                         e.rethrowIfCancellationSignal()
-                        LKLog.w(e) { "Error during reconnection." }
+                        logReconnectFailure(e)
                         // reconnect failed, retry.
                         continue
                     }
@@ -881,7 +884,7 @@ internal constructor(
                         client.onReadyForResponses()
                     } catch (e: Exception) {
                         e.rethrowIfCancellationSignal()
-                        LKLog.w(e) { "Error during reconnection." }
+                        logReconnectFailure(e)
                         // The signal socket failed, which says nothing about the peer connections:
                         // they are untouched, and unless the media transport failed too the server
                         // has not started the timer that drops the participant. So leave
@@ -1551,13 +1554,22 @@ internal constructor(
         }
     }
 
+    private fun logReconnectFailure(e: Exception) {
+        if (e is RoomException.ConnectException && e.fromWebSocketFailure) {
+            LKLog.appLog(LoggingLevel.WARN, e) { "Error during reconnection." }
+        } else {
+            LKLog.w(e) { "Error during reconnection." }
+        }
+    }
+
     override fun onTrickle(candidate: IceCandidate, target: LivekitRtc.SignalTarget) {
         LKLog.v { "received ice candidate from peer: $candidate, $target" }
         if (transport?.addIceCandidate(candidate, target) != true) {
-            if (isClosed) {
-                LKLog.d { "received candidate for $target after close. ignoring." } // teardown race
+            val message = { "received candidate for $target when we don't have one. ignoring." }
+            if (isClosed || !client.isCurrentAttempt()) {
+                LKLog.appLog(LoggingLevel.WARN, message = message)
             } else {
-                LKLog.w { "received candidate for $target when we don't have one. ignoring." }
+                missingIceTransports.log(LoggingLevel.WARN, "Received an ICE candidate without a transport for $target", telemetryScope, message)
             }
         }
     }
@@ -1796,7 +1808,9 @@ internal constructor(
             }
 
             dp = with(dp.toBuilder()) {
-                setFromEncryptedPayload(payload)
+                setFromEncryptedPayload(payload) {
+                    nonValidPayloads.log(LoggingLevel.WARN, scope = telemetryScope) { "Attempting to set from non-valid payload" }
+                }
                 build()
             }
         }
@@ -2171,10 +2185,7 @@ internal fun LivekitModels.DataPacket.asEncryptedPacketPayload(): LivekitModels.
     }
 }
 
-/** Every packet while decryption fails: bounded, see [Repeats]. ponytail: process-wide count, per Room if one Room's failures hide another's */
-private val nonValidPayloads = Repeats()
-
-internal fun LivekitModels.DataPacket.Builder.setFromEncryptedPayload(payload: LivekitModels.EncryptedPacketPayload) {
+private inline fun LivekitModels.DataPacket.Builder.setFromEncryptedPayload(payload: LivekitModels.EncryptedPacketPayload, invalidPayload: () -> Unit) {
     when (payload.valueCase) {
         LivekitModels.EncryptedPacketPayload.ValueCase.USER -> {
             this.user = payload.user
@@ -2210,7 +2221,7 @@ internal fun LivekitModels.DataPacket.Builder.setFromEncryptedPayload(payload: L
 
         LivekitModels.EncryptedPacketPayload.ValueCase.VALUE_NOT_SET -> {
             // decryption likely failed
-            nonValidPayloads.log(LoggingLevel.WARN) { "Attempting to set from non-valid payload" }
+            invalidPayload()
         }
     }
 }

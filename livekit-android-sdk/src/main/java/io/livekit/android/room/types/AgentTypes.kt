@@ -17,8 +17,10 @@
 package io.livekit.android.room.types
 
 import androidx.annotation.Keep
+import io.livekit.android.telemetry.Telemetry
 import io.livekit.android.util.LoggingLevel
 import io.livekit.android.util.Repeats
+import io.livekit.ffi.TelemetryScope
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -27,6 +29,7 @@ import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
 import kotlinx.serialization.descriptors.SerialDescriptor
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
+import java.util.WeakHashMap
 
 @Keep
 @Serializable
@@ -65,7 +68,7 @@ enum class AgentInput(val value: String) {
             "text" -> Text
             "video" -> Video
             else -> {
-                unknownValues.log(LoggingLevel.ERROR, telemetryMessage = "Unknown agent input value") { "Unknown agent input value: $value" }
+                unknownAgentValue("input", value)
                 Unknown
             }
         }
@@ -104,7 +107,7 @@ enum class AgentOutput(val value: String) {
             "audio" -> Audio
             "transcription" -> Transcription
             else -> {
-                unknownValues.log(LoggingLevel.ERROR, telemetryMessage = "Unknown agent output value") { "Unknown agent output value: $value" }
+                unknownAgentValue("output", value)
                 Unknown
             }
         }
@@ -156,7 +159,7 @@ enum class AgentSdkState(val value: String) {
             "speaking" -> Speaking
             "thinking" -> Thinking
             else -> {
-                unknownValues.log(LoggingLevel.ERROR, telemetryMessage = "Unknown agent sdk state value") { "Unknown agent sdk state value: $value" }
+                unknownAgentValue("sdk state", value)
                 Unknown
             }
         }
@@ -203,5 +206,12 @@ data class TranscriptionAttributes(
     val lkTranscriptionFinal: Boolean? = null,
 )
 
-/** A newer agent SDK's values arrive with every state change: bounded, see [Repeats]. */
-private val unknownValues = Repeats()
+private val unknownValues = WeakHashMap<TelemetryScope?, MutableMap<String, Repeats>>()
+
+private fun unknownAgentValue(kind: String, value: String) {
+    val scope = Telemetry.currentScope.get()
+    val repeats = synchronized(unknownValues) {
+        unknownValues.getOrPut(scope) { mutableMapOf() }.getOrPut(kind) { Repeats() }
+    }
+    repeats.log(LoggingLevel.ERROR, "Unknown agent $kind value", scope) { "Unknown agent $kind value: $value" }
+}
