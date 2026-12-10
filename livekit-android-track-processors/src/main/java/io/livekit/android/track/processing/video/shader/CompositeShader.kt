@@ -43,11 +43,13 @@ void main() {
 
     float edgeSoftness = 6.0; // higher = softer
 
-    // Create a smooth edge around binary transition
-    float smoothAlpha = smoothstep(0.5 - grad * edgeSoftness, 0.5 + grad * edgeSoftness, maskVal);
+    // Clamp feather > 0 so edge0 < edge1 always holds (GLSL ES 3.00 §8.3: smoothstep is
+    // undefined when edge0 >= edge1, which corrupts flat mask interiors on PowerVR GPUs).
+    float feather = max(0.05, grad * edgeSoftness);
+    float smoothAlpha = smoothstep(0.5 - feather, 0.5 + feather, maskVal);
 
     // Optional: preserve frame alpha, or override as fully opaque
-    vec4 blended = mix(bgTex, vec4(frameTex.rgb, 1.0), 0.0 + smoothAlpha);
+    vec4 blended = mix(bgTex, vec4(frameTex.rgb, 1.0), smoothAlpha);
 
     fragColor = blended;
 
@@ -127,7 +129,7 @@ internal data class CompositeShader(
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
         GlUtil.checkNoGLES2Error("renderComposite")
