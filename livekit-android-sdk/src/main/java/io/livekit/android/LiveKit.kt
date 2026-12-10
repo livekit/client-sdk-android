@@ -71,7 +71,9 @@ object LiveKit {
      * receive repair packets from the server, see
      * [io.livekit.android.room.track.RemoteTrackPublication.setFecProtection].
      * Video tracks published without simulcast also send FlexFEC, at a rate WebRTC adapts to the
-     * reported loss; WebRTC does not protect simulcast tracks with FlexFEC.
+     * reported loss unless
+     * [io.livekit.android.room.participant.BaseVideoTrackPublishOptions.fecProtection] sets one;
+     * WebRTC does not protect simulcast tracks with FlexFEC.
      * Disabled by default.
      *
      * This is a process-wide WebRTC setting, so it must be set before the first [Room] is

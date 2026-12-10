@@ -28,6 +28,8 @@ import io.livekit.android.room.DefaultsManager
 import io.livekit.android.room.RTCEngine
 import io.livekit.android.room.Room
 import io.livekit.android.room.RoomException
+import io.livekit.android.room.track.FecProtection
+import io.livekit.android.room.track.FecProtectionLevel
 import io.livekit.android.room.track.LocalVideoTrack
 import io.livekit.android.room.track.LocalVideoTrackOptions
 import io.livekit.android.room.track.ScreenSharePresets
@@ -959,6 +961,68 @@ class LocalParticipantMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(s
         val transceiver = peerConnection.transceivers.first()
 
         assertEquals(preference, transceiver.sender.parameters.degradationPreference)
+    }
+
+    @Test
+    fun publishFecProtection() = runTest {
+        room.videoTrackPublishDefaults = room.videoTrackPublishDefaults.copy(
+            simulcast = false,
+            fecProtection = FecProtection.Fixed(FecProtectionLevel.MEDIUM),
+        )
+        connect()
+
+        room.localParticipant.publishVideoTrack(track = createLocalTrack())
+
+        val fecProtection = requireNotNull(getPublisherPeerConnection().transceivers.first().sender.parameters.fecProtection)
+        assertEquals(RtpParameters.FecProtectionMode.FIXED, fecProtection.mode)
+        assertEquals(0.25, fecProtection.protectionFactor, 0.0)
+    }
+
+    @Test
+    fun publishDisabledFecProtection() = runTest {
+        room.videoTrackPublishDefaults = room.videoTrackPublishDefaults.copy(
+            simulcast = false,
+            fecProtection = FecProtection.Disabled,
+        )
+        connect()
+
+        room.localParticipant.publishVideoTrack(track = createLocalTrack())
+
+        val fecProtection = requireNotNull(getPublisherPeerConnection().transceivers.first().sender.parameters.fecProtection)
+        assertEquals(RtpParameters.FecProtectionMode.DISABLED, fecProtection.mode)
+    }
+
+    @Test
+    fun publishWithoutFecProtectionKeepsSenderDefault() = runTest {
+        connect()
+
+        room.localParticipant.publishVideoTrack(track = createLocalTrack())
+
+        assertNull(getPublisherPeerConnection().transceivers.first().sender.parameters.fecProtection)
+    }
+
+    @Test
+    fun backupCodecUsesSameFecProtectionAsPrimary() = runTest {
+        room.videoTrackPublishDefaults = room.videoTrackPublishDefaults.copy(
+            videoCodec = VideoCodec.VP9.codecName,
+            scalabilityMode = "L3T3",
+            backupCodec = BackupVideoCodec(codec = VideoCodec.VP8.codecName, simulcast = false),
+            fecProtection = FecProtection.Minimum(FecProtectionLevel.HIGH),
+        )
+
+        connect()
+        room.localParticipant.publishVideoTrack(track = createLocalTrack())
+
+        receiveSubscribedQualityUpdate(room.localParticipant.videoTrackPublications.first().first.sid)
+
+        val transceivers = getPublisherPeerConnection().transceivers
+        assertEquals(2, transceivers.size)
+
+        transceivers.forEach { transceiver ->
+            val fecProtection = requireNotNull(transceiver.sender.parameters.fecProtection)
+            assertEquals(RtpParameters.FecProtectionMode.MINIMUM, fecProtection.mode)
+            assertEquals(0.35, fecProtection.protectionFactor, 0.0)
+        }
     }
 
     @Test

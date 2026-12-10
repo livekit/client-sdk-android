@@ -51,6 +51,7 @@ import io.livekit.android.room.rpc.RpcClientManager
 import io.livekit.android.room.rpc.RpcManager
 import io.livekit.android.room.rpc.RpcServerManager
 import io.livekit.android.room.track.DataPublishReliability
+import io.livekit.android.room.track.FecProtection
 import io.livekit.android.room.track.FrameMetadataPublishOptions
 import io.livekit.android.room.track.LocalAudioTrack
 import io.livekit.android.room.track.LocalAudioTrackOptions
@@ -792,7 +793,10 @@ internal constructor(
                 transceiver.sortVideoCodecPreferences(finalOptions.videoCodec, capabilitiesGetter)
                 (track as LocalVideoTrack).codec = finalOptions.videoCodec
 
-                transceiver.applyDegradationPreference(finalOptions.degradationPreference, trackSource)
+                transceiver.applySenderParameters(finalOptions.degradationPreference, trackSource, finalOptions.fecProtection)
+                if (encodings.size > 1 && finalOptions.fecProtection.let { it != null && it != FecProtection.Disabled }) {
+                    LKLog.w { "fecProtection ${finalOptions.fecProtection} is ignored, WebRTC does not protect simulcast tracks with FlexFEC" }
+                }
             }
 
             // PublisherTransportObserver.onRenegotiationNeeded() gets triggered automatically
@@ -1491,12 +1495,13 @@ internal constructor(
                         simulcastTrack.sender = transceiver.sender
 
                         // The backup codec has its own sender, so it needs the same degradation
-                        // preference as the primary applied explicitly. Resolve the source the same
-                        // way the primary publish did, rather than reading it back off the
-                        // publication, so the two encoders can't disagree.
-                        transceiver.applyDegradationPreference(
+                        // preference and FEC protection as the primary applied explicitly. Resolve
+                        // the source the same way the primary publish did, rather than reading it
+                        // back off the publication, so the two encoders can't disagree.
+                        transceiver.applySenderParameters(
                             newOptions.degradationPreference,
                             resolveVideoTrackSource(track, newOptions),
+                            newOptions.fecProtection,
                         )
 
                         engine.negotiatePublisher()
@@ -1806,6 +1811,27 @@ abstract class BaseVideoTrackPublishOptions {
      */
     open val frameMetadata: FrameMetadataPublishOptions?
         get() = null
+
+    /**
+     * Proactive FlexFEC protection this client adds to the published track.
+     *
+     * When null, the default, the sender keeps WebRTC's own setting, which adapts the protection
+     * to the reported packet loss. Repair packets are sent out of the track's own bitrate, so more
+     * protection leaves less bitrate for the video itself.
+     *
+     * Repairs are only sent when FlexFEC was negotiated, which requires [io.livekit.android.LiveKit.enableFlexFec]
+     * and a server with upstream FlexFEC enabled. WebRTC does not protect simulcast tracks with
+     * FlexFEC, so this only takes effect with [simulcast] set to false.
+     *
+     * ```
+     * room.localParticipant.publishVideoTrack(
+     *     track,
+     *     VideoTrackPublishOptions(simulcast = false, fecProtection = FecProtection.Minimum(FecProtectionLevel.MEDIUM)),
+     * )
+     * ```
+     */
+    open val fecProtection: FecProtection?
+        get() = null
 }
 
 // Remember when adding any defaults to add it in the copy constructor of VideoTrackPublishOptions.
@@ -1818,6 +1844,7 @@ data class VideoTrackPublishDefaults(
     override val degradationPreference: RtpParameters.DegradationPreference? = null,
     override val simulcastLayers: List<VideoPreset>? = null,
     override val frameMetadata: FrameMetadataPublishOptions? = null,
+    override val fecProtection: FecProtection? = null,
 ) : BaseVideoTrackPublishOptions()
 
 data class VideoTrackPublishOptions(
@@ -1832,6 +1859,7 @@ data class VideoTrackPublishOptions(
     override val degradationPreference: RtpParameters.DegradationPreference? = null,
     override val simulcastLayers: List<VideoPreset>? = null,
     override val frameMetadata: FrameMetadataPublishOptions? = null,
+    override val fecProtection: FecProtection? = null,
 ) : BaseVideoTrackPublishOptions(), TrackPublishOptions {
     constructor(
         name: String? = null,
@@ -1850,6 +1878,7 @@ data class VideoTrackPublishOptions(
         degradationPreference = base.degradationPreference,
         simulcastLayers = base.simulcastLayers,
         frameMetadata = base.frameMetadata,
+        fecProtection = base.fecProtection,
     )
 
     fun createBackupOptions(): VideoTrackPublishOptions? {
@@ -2049,7 +2078,8 @@ private fun getDefaultDegradationPreference(source: Track.Source): RtpParameters
 
 /**
  * Applies [preference] to this transceiver's sender, falling back to the
- * source-based default from [getDefaultDegradationPreference].
+ * source-based default from [getDefaultDegradationPreference], and [fecProtection] when
+ * it is not null.
  *
  * Degradation preference is a property of the sender, not of the track, so every
  * sender feeding from a track needs it applied separately. In particular the backup
@@ -2057,12 +2087,16 @@ private fun getDefaultDegradationPreference(source: Track.Source): RtpParameters
  * libwebrtc resolve a preference implicitly from the native source's is_screencast
  * flag, diverging from the primary encoder.
  */
-private fun RtpTransceiver.applyDegradationPreference(
+private fun RtpTransceiver.applySenderParameters(
     preference: RtpParameters.DegradationPreference?,
     source: Track.Source,
+    fecProtection: FecProtection?,
 ) {
     val rtpParameters = sender.parameters
     rtpParameters.degradationPreference = preference ?: getDefaultDegradationPreference(source)
+    if (fecProtection != null) {
+        rtpParameters.fecProtection = fecProtection.toRtpFecProtection()
+    }
     sender.parameters = rtpParameters
 }
 
