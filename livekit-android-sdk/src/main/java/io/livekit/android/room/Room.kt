@@ -90,6 +90,12 @@ import io.livekit.android.room.track.Track
 import io.livekit.android.room.track.TrackPublication
 import io.livekit.android.room.types.toSDKType
 import io.livekit.android.room.util.ConnectionWarmer
+import io.livekit.android.telemetry.RTCTelemetry
+import io.livekit.android.telemetry.Telemetry
+import io.livekit.android.telemetry.end
+import io.livekit.android.telemetry.guarded
+import io.livekit.android.telemetry.observeForTelemetry
+import io.livekit.android.telemetry.telemetry
 import io.livekit.android.util.FlowObservable
 import io.livekit.android.util.LKLog
 import io.livekit.android.util.flow
@@ -98,11 +104,16 @@ import io.livekit.android.util.invoke
 import io.livekit.android.util.rethrowIfCancellationSignal
 import io.livekit.android.webrtc.getFilteredStats
 import io.livekit.android.webrtc.peerconnection.executeBlockingOnRTCThread
+import io.livekit.ffi.TelemetryScope
+import io.livekit.ffi.TelemetrySpan
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
@@ -110,6 +121,7 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.plus
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -125,8 +137,14 @@ import livekit.org.webrtc.RendererCommon
 import livekit.org.webrtc.RtpReceiver
 import livekit.org.webrtc.SurfaceViewRenderer
 import livekit.org.webrtc.audio.AudioDeviceModule
+import uniffi.livekit_telemetry.RoomIdentity
+import uniffi.livekit_telemetry.SpanName
+import uniffi.livekit_telemetry.SpanOutcome
+import uniffi.livekit_telemetry.SpanStep
+import uniffi.livekit_telemetry.TelemetryReconnectReason
 import java.net.URI
 import java.util.Date
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Named
 import kotlin.time.Duration
 
@@ -181,9 +199,85 @@ constructor(
     private val eventBus = BroadcastEventBus<RoomEvent>()
     val events = eventBus.readOnly()
 
+    /**
+     * This Room's session in the telemetry pipeline, one trace for the Room's lifetime; null after
+     * [LiveKit.disableTelemetry][io.livekit.android.LiveKit.disableTelemetry].
+     */
+    @VisibleForTesting
+    internal var telemetryScope: TelemetryScope? = Telemetry.scope(context)
+    private val rtcTelemetry = telemetryScope?.let { RTCTelemetry(this, it) }
+
+    /** Removes this Room's audio route and focus listeners: an app-supplied handler can outlive it. */
+    private val stopAudioTelemetry = telemetryScope?.let { audioSwitchHandler?.observeForTelemetry() }
+
+    /** Counts [connect] calls, under [stateLock]: an attempt knows whether a newer one started. */
+    @Volatile
+    private var connectAttempts = 0
+
+    /**
+     * The connect attempt that wants the audio handler running, or null: set by [connect] and
+     * cleared with [State.DISCONNECTED], under [stateLock]; applied by [syncAudioHandler].
+     */
+    @Volatile
+    private var audioClaim: AudioClaim? = null
+
+    /** What the audio handler was last told, by the thread inside [syncAudioHandler]. */
+    @Volatile
+    private var audioStarted = false
+    private val audioSyncing = AtomicBoolean(false)
+
+    /** The user-initiated connect, open from [connect] to [onEngineConnected]; the engine stamps its checkpoints. */
+    @Volatile
+    private var connectSpan: TelemetrySpan? = null
+        set(value) {
+            field = value
+            engine.connectSpan = value
+        }
+
+    private val connectSpanLock = Any()
+
+    /**
+     * Takes [span] for its one terminal effect: non-null only while it is still [connectSpan], which
+     * it then clears. Every path that ends the connect span claims it here, so none ends it twice.
+     */
+    private fun claimConnectSpan(span: TelemetrySpan?): TelemetrySpan? = synchronized(connectSpanLock) {
+        span?.takeIf { it === connectSpan }?.also { connectSpan = null }
+    }
+
+    /**
+     * Records an app event in this Room's telemetry, exported as `custom.<name>` next to the SDK's
+     * own records, with this Room's correlation attributes.
+     *
+     * ```
+     * room.emitTelemetryEvent("checkout.started", mapOf("cart.items" to "3"))
+     * ```
+     *
+     * Names and keys up to 128 bytes, values up to 1024 bytes, at most 64 attributes and no `lk.`
+     * keys; anything else is dropped, never truncated.
+     */
+    @JvmOverloads
+    fun emitTelemetryEvent(name: String, attributes: Map<String, String> = emptyMap()) {
+        guarded { telemetryScope?.emitCustom(name, attributes) }
+    }
+
+    /**
+     * Sets a correlation attribute on every telemetry record this Room captures from now on, to
+     * match them with your own data (an order id, a tenant); `null` removes it.
+     *
+     * ```
+     * room.setTelemetryAttribute("app.order_id", order.id)
+     * ```
+     *
+     * Same limits as [emitTelemetryEvent], at most 64 per Room.
+     */
+    fun setTelemetryAttribute(key: String, value: String?) {
+        guarded { telemetryScope?.setAttribute(key, value) }
+    }
+
     init {
         engine.listener = this
-
+        engine.telemetryScope = telemetryScope
+        engine.rtcTelemetry = rtcTelemetry
         // Register SDK-internal text-stream handlers for the RPC v2 transport. These reserve
         // the topics `lk.rpc_request` and `lk.rpc_response` from user-level handler registration.
         incomingDataStreamManager.registerTextStreamHandler(RPC_REQUEST_DATA_STREAM_TOPIC) { receiver, fromIdentity ->
@@ -268,14 +362,9 @@ constructor(
     var state: State by flowDelegate(State.DISCONNECTED) { new, old ->
         if (new != old) {
             when (new) {
-                State.CONNECTING -> {
-                    audioHandler.start()
-                    communicationWorkaround.start()
-                }
-
                 State.DISCONNECTED -> {
-                    audioHandler.stop()
-                    communicationWorkaround.stop()
+                    // Applied by syncAudioHandler, outside stateLock: the handler is app code.
+                    audioClaim = null
                     audioRecordPrewarmer.stop()
                 }
 
@@ -398,6 +487,7 @@ constructor(
      */
     val localParticipant: LocalParticipant = localParticipantFactory.create(dynacast = false).apply {
         internalListener = this@Room
+        telemetryScope = this@Room.telemetryScope
     }
 
     private var mutableRemoteParticipants by flowDelegate(emptyMap<Participant.Identity, RemoteParticipant>())
@@ -509,6 +599,12 @@ constructor(
             throw IllegalStateException("Room.connect attempted while room is not disconnected!")
         }
         val roomOptions: RoomOptions
+        // This attempt's own span, number and scope: a later attempt replaces the fields, never these.
+        val attempt: TelemetrySpan?
+        val attemptNumber: Int
+        val attemptScope: CoroutineScope
+        val attemptTelemetry: Job
+        val audioStarted: CompletableDeferred<Unit>
         stateLock.withLock {
             if (state != State.DISCONNECTED) {
                 throw IllegalStateException("Room.connect attempted while room is not disconnected!")
@@ -519,10 +615,29 @@ constructor(
                 job.join()
             }
 
+            // Telemetry first: CONNECTING runs app code (the audio handler, state observers), and
+            // what it records belongs to this attempt.
+            engine.disconnectReasonForTelemetry = null // this attempt's own, if it ends early
+            // A reused Room may join another project: the last session's room and participant
+            // stay on its own records (its disconnect is already queued), never on this attempt's.
+            guarded { telemetryScope?.setRoom(RoomIdentity()) }
+            // One connect() = one attempt; reconnect cycles get their own spans. Opened before the
+            // server below: an open `lk.connect` holds cached uploads, so none leaves mid-connect.
+            attempt = guarded { telemetryScope?.start(SpanName.Connect, null) }
+            connectSpan = attempt
+            attemptNumber = ++connectAttempts
+            audioStarted = AudioClaim(attemptNumber).also { audioClaim = it }.started
+            // The Room's destination and grant from the start, so an attempt failing before the join still uploads.
+            guarded { telemetryScope?.setServer(url, token) }
+
             state = State.CONNECTING
             connectOptions = options
 
-            coroutineScope = CoroutineScope(defaultDispatcher + SupervisorJob())
+            attemptScope = CoroutineScope(defaultDispatcher + SupervisorJob() + Telemetry.currentScope.asContextElement(telemetryScope))
+            coroutineScope = attemptScope
+            // Its own job: a cancelled caller stops this attempt's stats without touching the Room's state.
+            attemptTelemetry = Job(attemptScope.coroutineContext.job)
+            rtcTelemetry?.start(attemptScope + attemptTelemetry)
 
             roomOptions = getCurrentRoomOptions()
 
@@ -543,12 +658,21 @@ constructor(
                 engine.e2EEManager = e2eeManager
             }
         }
+        // CONNECTING starts the audio handler, app code: outside the lock, which a synchronous
+        // disconnect() from it takes. Another thread may still run an older attempt's start:
+        // this attempt goes on once the handler runs for it, and fails with what its own start threw.
+        try {
+            syncAudioHandler()
+            audioStarted.await()
+        } catch (e: Exception) {
+            endAttempt(e, attemptNumber, attempt, attemptTelemetry)
+        }
 
         // Use an empty coroutineExceptionHandler since we want to
         // rethrow all throwables from the connect job.
         val emptyCoroutineExceptionHandler = CoroutineExceptionHandler { _, _ -> }
-        val connectJob = coroutineScope.launch(
-            ioDispatcher + emptyCoroutineExceptionHandler,
+        val connectJob = attemptScope.launch(
+            ioDispatcher + emptyCoroutineExceptionHandler + Telemetry.currentSpan.asContextElement(attempt),
         ) {
             if (audioProcessingController is AuthedAudioProcessingController) {
                 audioProcessingController.authenticate(url, token)
@@ -616,7 +740,7 @@ constructor(
                 var cancelPreconnect: (() -> Unit)? = null
 
                 if (audioTrackPublishDefaults.preconnect) {
-                    cancelPreconnect = startPreconnectAudioJob(roomScope = coroutineScope)
+                    cancelPreconnect = startPreconnectAudioJob(roomScope = attemptScope)
                 }
                 // Enable through setMicrophoneEnabled rather than publishing directly,
                 // so that this serializes with any concurrent enable calls from the app
@@ -630,7 +754,7 @@ constructor(
                 localParticipant.setCameraEnabled(true)
             }
 
-            coroutineScope.launch {
+            attemptScope.launch {
                 if (enableMetrics) {
                     collectMetrics(room = this@Room, rtcEngine = engine)
                 }
@@ -648,15 +772,32 @@ constructor(
         connectJob.invokeOnCompletion { cause ->
             outerHandler.dispose()
             error = cause
+            // Here, not after join(): a cancelled caller leaves join() before this attempt ends,
+            // and an open `lk.connect` holds uploads. Only this attempt's span, if nothing ended it first.
+            if (cause != null) claimConnectSpan(attempt)?.let { guarded { it.end(cause) } }
         }
-        connectJob.join()
+        try {
+            connectJob.join()
+        } catch (e: CancellationException) {
+            // A cancelled caller leaves join() before its attempt ends.
+            endAttempt(e, attemptNumber, attempt, attemptTelemetry)
+        }
+        error?.let { endAttempt(it, attemptNumber, attempt, attemptTelemetry) }
+    }
 
-        error?.let {
-            if (it !is CancellationException) {
-                handleDisconnect(DisconnectReason.JOIN_FAILURE)
-            }
-            throw it
+    /**
+     * Ends attempt [attemptNumber] of [connect], which failed with [e], and throws [e]. A failure
+     * disconnects, unless a disconnect or a newer attempt came first. A cancelled caller leaves the
+     * Room's state as it is, as before telemetry: only the attempt's [span] and [telemetry] end.
+     */
+    private fun endAttempt(e: Throwable, attemptNumber: Int, span: TelemetrySpan?, telemetry: Job): Nothing {
+        if (e is CancellationException) {
+            claimConnectSpan(span)?.let { guarded { it.end(e) } }
+            telemetry.cancel()
+        } else {
+            handleDisconnect(DisconnectReason.JOIN_FAILURE, attemptNumber)
         }
+        throw e
     }
 
     /**
@@ -666,6 +807,9 @@ constructor(
         if (state == State.DISCONNECTED) {
             return
         }
+        // Only the app's own disconnect stops a pending publish: a failed join, a server leave or a
+        // lost connection fails it.
+        engine.stopPendingPublishes(CancellationException("Room.disconnect()"))
         engine.client.sendLeave()
         handleDisconnect(DisconnectReason.CLIENT_INITIATED)
     }
@@ -714,6 +858,7 @@ constructor(
      */
     fun release() {
         disconnect()
+        stopAudioTelemetry?.invoke()
         closeableManager.close()
     }
 
@@ -746,11 +891,30 @@ constructor(
 
         localParticipant.updateFromInfo(response.participant)
         localParticipant.setEnabledPublishCodecs(response.enabledPublishCodecsList)
+        updateTelemetryRoom()
 
+        // A replaced attempt's JOIN completes this session (main behavior): the tracks it announced are not this session's to trace.
+        val replacedJoin = !engine.client.lastJoinCurrent
         if (response.otherParticipantsList.isNotEmpty()) {
             response.otherParticipantsList.forEach { info ->
-                getOrCreateRemoteParticipant(Participant.Identity(info.identity), info)
+                getOrCreateRemoteParticipant(Participant.Identity(info.identity), info, replacedJoin)
             }
+        }
+    }
+
+    /** The room and local participant on every telemetry record of this session from now on. */
+    private fun updateTelemetryRoom() {
+        // A replaced attempt's JOIN completed this session (main behavior): its room and participant are not this session's.
+        if (!engine.client.lastJoinCurrent) return
+        guarded {
+            telemetryScope?.setRoom(
+                RoomIdentity(
+                    sid = sid?.sid?.takeIf { it.isNotEmpty() },
+                    name = name,
+                    participantSid = localParticipant.sid.value.takeIf { it.isNotEmpty() },
+                    participantIdentity = localParticipant.identity?.value,
+                ),
+            )
         }
     }
 
@@ -924,6 +1088,7 @@ constructor(
     private fun getOrCreateRemoteParticipant(
         identity: Participant.Identity,
         info: LivekitModels.ParticipantInfo,
+        replacedJoin: Boolean = false,
     ): RemoteParticipant {
         var participant = remoteParticipants[identity]
         if (participant != null) {
@@ -1032,6 +1197,8 @@ constructor(
         }
 
         participant.updateFromInfo(info)
+        // Marked before the map below makes them visible: an app observer may subscribe at once.
+        if (replacedJoin) rtcTelemetry?.notThisSession?.addAll(participant.trackPublications.values)
 
         val newRemoteParticipants = mutableRemoteParticipants.toMutableMap()
         newRemoteParticipants[identity] = participant
@@ -1101,22 +1268,30 @@ constructor(
         if (state == State.RECONNECTING) {
             return
         }
-        engine.reconnect()
+        engine.reconnect(TelemetryReconnectReason.NETWORK_CHANGED)
     }
 
-    private fun handleDisconnect(reason: DisconnectReason) {
+    /** Ends the session; with an [attempt] number, only while that [connect] attempt is still the latest. */
+    private fun handleDisconnect(reason: DisconnectReason, attempt: Int? = null) {
         if (state == State.DISCONNECTED) {
             return
         }
+        var ended: AudioClaim? = null
         runBlocking {
             stateLock.withLock {
-                if (state == State.DISCONNECTED) {
+                if (state == State.DISCONNECTED || (attempt != null && attempt != connectAttempts)) {
                     return@runBlocking
                 }
+                ended = audioClaim
                 networkCallbackManager.unregisterCallback()
                 hasLostConnectivity = false
 
                 state = State.DISCONNECTED
+                guarded {
+                    claimConnectSpan(connectSpan)?.run { if (reason == DisconnectReason.CLIENT_INITIATED) cancel() else fail(reason.name) }
+                    // Once per real session: never on a reconnect.
+                    telemetryScope?.disconnected(engine.disconnectReasonForTelemetry ?: reason.telemetry)
+                }
                 cleanupRoom()
                 engine.close()
 
@@ -1127,6 +1302,82 @@ constructor(
                 coroutineScope.cancel()
             }
         }
+        // An attempt still waiting for its start ends here, outside stateLock: its caller resumes.
+        ended?.started?.cancel()
+        syncAudioHandler()
+    }
+
+    /** One [connect] attempt's claim on the audio handler. */
+    private class AudioClaim(val attempt: Int) {
+        /** Completes once the handler runs for this attempt, fails with what its start threw, or is cancelled when the attempt ends first. */
+        val started = CompletableDeferred<Unit>()
+    }
+
+    /**
+     * Brings the audio handler in line with [audioClaim], never under [stateLock]: its start and
+     * stop are app code, which may call back into this Room (a synchronous [disconnect]) or wait
+     * on a thread that does. One thread at a time runs them, in order, and applies every change
+     * made meanwhile, by its own callbacks included, before it lets go: the last state wins.
+     */
+    private fun syncAudioHandler() {
+        while (audioSyncing.compareAndSet(false, true)) {
+            try {
+                applyAudioClaim()
+            } finally {
+                audioSyncing.set(false)
+            }
+            // A change made after the last check, while the flag was still set, was left to this thread.
+            val claim = audioClaim
+            if (if (claim == null) !audioStarted else audioStarted && claim.started.isCompleted) return
+        }
+    }
+
+    /** [syncAudioHandler]'s work, on the one thread that holds `audioSyncing`. */
+    private fun applyAudioClaim() {
+        while (true) {
+            val claim = audioClaim
+            when {
+                claim == null && audioStarted -> {
+                    audioStarted = false
+                    stopAudioHandler()
+                }
+                claim == null -> return
+                // Whichever attempt's start it was, the handler now runs for the latest one.
+                audioStarted -> {
+                    claim.started.complete(Unit)
+                    return
+                }
+                else -> startAudioHandler(claim)
+            }
+        }
+    }
+
+    /**
+     * Starts the audio handler for [claim]. A start that throws is unwound and fails that attempt
+     * as a failed join, unless a newer one replaced it meanwhile, and its [connect] throws the exception.
+     */
+    @Suppress("TooGenericExceptionCaught") // app code: whatever it throws fails the attempt
+    private fun startAudioHandler(claim: AudioClaim) {
+        try {
+            audioHandler.start()
+            communicationWorkaround.start()
+            audioStarted = true
+        } catch (e: Exception) {
+            stopAudioHandler()
+            claim.started.completeExceptionally(e)
+            handleDisconnect(DisconnectReason.JOIN_FAILURE, claim.attempt)
+        }
+    }
+
+    /** The audio handler's stop is app code: what it throws is logged, and the workaround still stops. */
+    @Suppress("TooGenericExceptionCaught")
+    private fun stopAudioHandler() {
+        try {
+            audioHandler.stop()
+        } catch (e: Exception) {
+            LKLog.e(e) { "The audio handler failed to stop" }
+        }
+        communicationWorkaround.stop()
     }
 
     /**
@@ -1286,6 +1537,15 @@ constructor(
      * @suppress
      */
     override fun onEngineConnected() {
+        // Ended before the state's observers run: their app code may end this session and start the next one.
+        guarded {
+            claimConnectSpan(connectSpan)?.run {
+                step(SpanStep.Engine)
+                step(SpanStep.PcConnected)
+                step(SpanStep.RoomConnected)
+                end(SpanOutcome.OK, null)
+            }
+        }
         state = State.CONNECTED
         eventBus.postEvent(RoomEvent.Connected(this), coroutineScope)
     }
@@ -1399,6 +1659,7 @@ constructor(
     override fun onRoomUpdate(update: LivekitModels.Room) {
         if (update.sid != null) {
             sid = Sid(update.sid)
+            updateTelemetryRoom()
         }
         val oldMetadata = metadata
         metadata = update.metadata
@@ -1646,6 +1907,7 @@ constructor(
      * @suppress
      */
     override fun onTrackUnpublished(publication: RemoteTrackPublication, participant: RemoteParticipant) {
+        engine.rtcTelemetry?.unpublished(publication.sid)
         eventBus.postEvent(RoomEvent.TrackUnpublished(this, publication, participant), coroutineScope)
     }
 
@@ -1667,6 +1929,7 @@ constructor(
     override fun onTrackUnpublished(publication: LocalTrackPublication, participant: LocalParticipant) {
         e2eeManager?.removePublishedTrack(publication.track!!, publication, participant, this)
         publication.track?.let { frameMetadataManager.removePublishedTrack(it) }
+        engine.rtcTelemetry?.unpublished(publication.sid)
         eventBus.postEvent(RoomEvent.TrackUnpublished(this, publication, participant), coroutineScope)
     }
 
@@ -1734,6 +1997,7 @@ constructor(
         exception: Exception,
         participant: RemoteParticipant,
     ) {
+        engine.rtcTelemetry?.subscriptionFailed(sid, exception)
         eventBus.postEvent(RoomEvent.TrackSubscriptionFailed(this, sid, exception, participant), coroutineScope)
     }
 
@@ -1811,7 +2075,9 @@ sealed class RoomException(message: String? = null, cause: Throwable? = null) :
      * failure did not come with an HTTP response, such as a network error.
      */
     class ConnectException(message: String? = null, cause: Throwable? = null, val statusCode: Int? = null) :
-        RoomException(message, cause)
+        RoomException(message, cause) {
+        internal var fromWebSocketFailure = false
+    }
 }
 
 internal fun unpackStreamId(packed: String): Pair<String, String?> {

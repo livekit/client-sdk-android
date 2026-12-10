@@ -64,6 +64,42 @@ jobs:
     - name: Build and test with Gradle
       run: ./gradlew assembleRelease livekit-android-test:testRelease "-PlivekitUniffiLibDir=${{ steps.uniffi.outputs.lib_dir }}"
 
+      # The telemetry end-to-end story runs the released Rust core (the host library fetched above,
+      # the version gradle/libs.versions.toml pins) under Robolectric and posts OTLP to a local
+      # collector, which writes what the test reads back (livekit-android-test/src/test/resources/telemetry/otelcol.yaml).
+      # This run owns its collector (stopped by its PID), a free port and a fresh capture file; the
+      # test and the upload below read that file only. Only this step sets LK_TELEMETRY_ENDPOINT:
+      # with it set, a missing collector or core fails the story instead of skipping it, and the
+      # check below fails the job unless it ran.
+    - name: Telemetry E2E test
+      run: |
+        [ "$(uname -sm)" = "Linux x86_64" ] || { echo "the collector checksum below is for linux_amd64"; exit 1; }
+        curl -sSfL -o "$RUNNER_TEMP/otelcol.tar.gz" "https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.162.0/otelcol-contrib_0.162.0_linux_amd64.tar.gz"
+        echo "fcc063749f730f8c21fe29f2d340ff174f5f1c5885bd3156fb6c985a3036fcc3  $RUNNER_TEMP/otelcol.tar.gz" | sha256sum -c -
+        tar -xzf "$RUNNER_TEMP/otelcol.tar.gz" -C "$RUNNER_TEMP" otelcol-contrib
+        export LK_TELEMETRY_COLLECTOR_PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+        export LK_TELEMETRY_CAPTURE="$RUNNER_TEMP/telemetry-otlp.jsonl"
+        export LK_TELEMETRY_ENDPOINT="http://127.0.0.1:$LK_TELEMETRY_COLLECTOR_PORT"
+        rm -f "$LK_TELEMETRY_CAPTURE"
+        "$RUNNER_TEMP/otelcol-contrib" --config livekit-android-test/src/test/resources/telemetry/otelcol.yaml > "$RUNNER_TEMP/otelcol.log" 2>&1 &
+        collector=$!
+        trap 'kill "$collector" 2>/dev/null || true' EXIT
+        timeout 30 bash -c 'until curl -s -o /dev/null "$LK_TELEMETRY_ENDPOINT"; do sleep 1; done' || { cat "$RUNNER_TEMP/otelcol.log"; exit 1; }
+        kill -0 "$collector" || { cat "$RUNNER_TEMP/otelcol.log"; echo "another process answers on $LK_TELEMETRY_ENDPOINT"; exit 1; }
+        ./gradlew livekit-android-test:testReleaseUnitTest --tests 'io.livekit.android.telemetry.*' --rerun \
+          "-PlivekitUniffiLibDir=${{ steps.uniffi.outputs.lib_dir }}"
+        report=livekit-android-test/build/test-results/testReleaseUnitTest/TEST-io.livekit.android.telemetry.TelemetryMockE2ETest.xml
+        grep -q 'tests="1" skipped="0" failures="0" errors="0"' "$report" || { head -c 2000 "$report"; echo "TelemetryMockE2ETest did not run and pass"; exit 1; }
+        test -s "$LK_TELEMETRY_CAPTURE" || { echo "the collector captured nothing"; exit 1; }
+
+    - name: Upload captured OTLP
+      if: always()
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: telemetry-e2e-otlp
+        path: ${{ runner.temp }}/telemetry-otlp.jsonl
+        if-no-files-found: ignore
+
     - name: Run Detekt
       run: ./gradlew livekit-android-sdk:detektRelease
 

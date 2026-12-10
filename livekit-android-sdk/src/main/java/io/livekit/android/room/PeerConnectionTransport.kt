@@ -29,8 +29,10 @@ import io.livekit.android.room.util.createOffer
 import io.livekit.android.room.util.findConstraint
 import io.livekit.android.room.util.setLocalDescription
 import io.livekit.android.room.util.setRemoteDescription
+import io.livekit.android.telemetry.Telemetry
 import io.livekit.android.util.Either
 import io.livekit.android.util.LKLog
+import io.livekit.android.util.LoggingLevel
 import io.livekit.android.util.debounce
 import io.livekit.android.webrtc.SdpExt
 import io.livekit.android.webrtc.SdpFmtp
@@ -45,6 +47,7 @@ import io.livekit.android.webrtc.peerconnection.launchBlockingOnRTCThread
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -84,7 +87,7 @@ constructor(
     private val rtcThreadToken: RTCThreadToken,
     @Assisted private val singlePeerConnection: Boolean = false,
 ) {
-    private val coroutineScope = CoroutineScope(ioDispatcher + SupervisorJob())
+    private val coroutineScope = CoroutineScope(ioDispatcher + SupervisorJob() + Telemetry.currentScope.asContextElement())
 
     @VisibleForTesting
     internal val peerConnection: PeerConnection = executeBlockingOnRTCThread(rtcThreadToken) {
@@ -441,7 +444,7 @@ constructor(
                 "${if (remote) "remote" else "local"} description, " +
                 "${mungedSdp.type} type failed, falling back to unmodified."
         }
-        LKLog.w { "error: $mungedErrorMessage" }
+        LKLog.appLog(LoggingLevel.WARN) { "error: $mungedErrorMessage" }
 
         val result = launchRTCIfNotClosed {
             if (remote) {
@@ -464,7 +467,7 @@ constructor(
                     "${if (remote) "remote" else "local"} description, " +
                     "${sdp.type} type failed!"
             }
-            LKLog.w { "error: $errorMessage" }
+            LKLog.appLog(LoggingLevel.WARN) { "error: $errorMessage" }
         }
         return sdp
     }

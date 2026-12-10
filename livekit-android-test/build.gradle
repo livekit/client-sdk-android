@@ -127,6 +127,7 @@ dependencies {
     implementation libs.byte.buddy
     kapt libs.dagger.compiler
 
+    testImplementation project(":livekit-android-camerax")
     testImplementation libs.junit
     testImplementation libs.robolectric
     // livekit-ffi depends on jna's *aar*, which only carries Android .so dispatch libs. Host

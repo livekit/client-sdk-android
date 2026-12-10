@@ -30,7 +30,10 @@ import io.livekit.android.room.datastream.outgoing.DataChunker
 import io.livekit.android.room.datastream.outgoing.StreamDestination
 import io.livekit.android.room.datastream.outgoing.TextStreamSender
 import io.livekit.android.room.participant.Participant
+import io.livekit.android.telemetry.Telemetry
 import io.livekit.android.util.LKLog
+import io.livekit.android.util.LoggingLevel
+import io.livekit.android.util.Repeats
 import io.livekit.android.util.UniffiNativeLibrary
 import io.livekit.android.util.rethrowIfCancellationSignal
 import kotlinx.coroutines.CancellationException
@@ -38,6 +41,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
@@ -151,6 +155,10 @@ internal constructor(
 
     private val textStreamHandlers = Collections.synchronizedMap(mutableMapOf<String, TextStreamHandler>())
     private val byteStreamHandlers = Collections.synchronizedMap(mutableMapOf<String, ByteStreamHandler>())
+
+    /** Once per stream, so per transcription segment for an app without that handler: bounded. */
+    private val unhandledTextStreams = Repeats()
+    private val unhandledByteStreams = Repeats()
 
     private val ffiLock = Any()
     private var outgoing: FfiOutgoingDataStreamManager? = null
@@ -309,7 +317,7 @@ internal constructor(
                 block(manager)
             } catch (e: Exception) {
                 e.rethrowIfCancellationSignal()
-                LKLog.w(e) { "Failed to $action." }
+                LKLog.w(e, telemetryMessage = "A data stream operation failed") { "Failed to $action." }
             }
             return true
         }
@@ -482,7 +490,8 @@ internal constructor(
                 throw e
             } catch (e: Exception) {
                 LKLog.w(e) { "Failed to send data stream packets." }
-                throw FfiPacketDeliveryException.Failed(e.message ?: "Unable to deliver data stream packets.")
+                // The core logs this reason: the type only, never the exception's (app or network) text.
+                throw FfiPacketDeliveryException.Failed("Unable to deliver data stream packets: ${e.javaClass.simpleName}")
             }
         }
     }
@@ -507,7 +516,7 @@ internal constructor(
             val info = ffiInfo.toSdk(ffiInfo.encryptionType.toSdk())
             val handler = textStreamHandlers[info.topic]
             if (handler == null) {
-                LKLog.w {
+                unhandledTextStreams.log(LoggingLevel.WARN, "Received a text stream with no handler for its topic", engine.telemetryScope) {
                     "Received text stream for topic \"${info.topic}\", but no handler was found. Ignoring. " +
                         "(stream ${info.id} from $identity)"
                 }
@@ -527,7 +536,7 @@ internal constructor(
             val info = ffiInfo.toSdk(ffiInfo.encryptionType.toSdk())
             val handler = byteStreamHandlers[info.topic]
             if (handler == null) {
-                LKLog.w {
+                unhandledByteStreams.log(LoggingLevel.WARN, "Received a byte stream with no handler for its topic", engine.telemetryScope) {
                     "Received byte stream for topic \"${info.topic}\", but no handler was found. Ignoring. " +
                         "(stream ${info.id} from $identity)"
                 }
@@ -580,11 +589,12 @@ internal constructor(
      * let one of them stall the core's runtime thread and with it every other incoming stream.
      */
     private fun deliver(block: () -> Unit) {
-        coroutineScope.launch {
+        coroutineScope.launch(Telemetry.currentScope.asContextElement(engine.telemetryScope)) {
             try {
                 block()
             } catch (e: Exception) {
-                LKLog.e(e) { "Unhandled exception when invoking stream handler!" }
+                // The handler and its exception are the app's: telemetry gets a fixed message.
+                LKLog.e(e, telemetryMessage = "Stream handler failed") { "Unhandled exception when invoking stream handler!" }
             }
         }
     }

@@ -27,7 +27,10 @@ import io.livekit.android.room.datastream.outgoing.useStreamSender
 import io.livekit.android.room.participant.Participant.Identity
 import io.livekit.android.rpc.RpcError
 import io.livekit.android.util.LKLog
+import io.livekit.android.util.LoggingLevel
+import io.livekit.android.util.Repeats
 import io.livekit.android.util.byteLength
+import io.livekit.android.util.rethrowIfCancellationSignal
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -69,6 +72,32 @@ class RpcClientManager @Inject constructor(
     private val pendingResponses = Collections.synchronizedMap(mutableMapOf<String, PendingRpcResponse>())
 
     /**
+     * This client's requests that already settled (answered, timed out, cancelled, failed to
+     * send): a late ack or response for one is expected, anything else is not. The most recent
+     * [SETTLED_KEPT] only. ponytail: an answer later than that many newer requests logs as unexpected.
+     */
+    private val settled = Collections.synchronizedSet(
+        Collections.newSetFromMap(
+            object : LinkedHashMap<String, Boolean>() {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?) = size > SETTLED_KEPT
+            },
+        ),
+    )
+
+    private val unexpectedAcks = Repeats()
+    private val unexpectedResponses = Repeats()
+    private val unexpectedErrors = Repeats()
+
+    private fun unexpected(requestId: String, what: String, repeats: Repeats) {
+        val message = { "$what received for unexpected RPC request, id = $requestId" }
+        if (requestId in settled) {
+            LKLog.appLog(LoggingLevel.ERROR, message = message)
+        } else {
+            repeats.log(LoggingLevel.ERROR, "$what received for an unexpected RPC request", engine.telemetryScope, message)
+        }
+    }
+
+    /**
      * @throws RpcError
      */
     suspend fun performRpc(
@@ -103,6 +132,7 @@ class RpcClientManager @Inject constructor(
         val ackTimeoutJob = launch {
             delay(maxRoundTripLatency)
             if (pendingAcks.remove(requestId) != null) {
+                settled += requestId
                 pendingResponses.remove(requestId)
                 responseDeferred.completeExceptionally(
                     RpcError.BuiltinRpcError.CONNECTION_TIMEOUT.create(),
@@ -113,6 +143,7 @@ class RpcClientManager @Inject constructor(
         val responseTimeoutJob = launch {
             delay(responseTimeout)
             if (pendingResponses.remove(requestId) != null) {
+                settled += requestId
                 responseDeferred.completeExceptionally(
                     RpcError.BuiltinRpcError.RESPONSE_TIMEOUT.create(),
                 )
@@ -120,11 +151,13 @@ class RpcClientManager @Inject constructor(
         }
 
         // Register pending state BEFORE the suspending publish so a response that arrives
-        // during the publish path is routed correctly (spec #12).
+        // during the publish path is routed correctly (spec #12). From here on every exit (an
+        // answer, a timeout, a failed send, a cancellation mid-publish) unregisters it below.
         pendingAcks[requestId] = PendingRpcAck(destinationIdentity) {
             ackTimeoutJob.cancel()
         }
         pendingResponses[requestId] = PendingRpcResponse(destinationIdentity) { responsePayload, error ->
+            settled += requestId // before the ack check: an ack after this response is late, not unexpected
             if (pendingAcks.remove(requestId) != null) {
                 LKLog.i { "RPC response received before ack, id: $requestId" }
                 ackTimeoutJob.cancel()
@@ -137,29 +170,26 @@ class RpcClientManager @Inject constructor(
             }
         }
 
-        val publishResult = if (remoteClientProtocol >= ClientProtocolVersion.DATA_STREAM_RPC.value) {
-            publishRpcRequestV2(destinationIdentity, requestId, method, payload, effectiveTimeout)
-        } else {
-            publishRpcRequestV1(destinationIdentity, requestId, method, payload, effectiveTimeout)
-        }
-
-        if (publishResult.isFailure) {
-            pendingAcks.remove(requestId)
-            pendingResponses.remove(requestId)
-            ackTimeoutJob.cancel()
-            responseTimeoutJob.cancel()
-            val cause = publishResult.exceptionOrNull()
-            val exception = cause as? RpcError
-                ?: RpcError.BuiltinRpcError.SEND_FAILED.create(
-                    data = "Error while sending rpc request.",
-                    cause = cause,
-                )
-            throw exception
-        }
-
         try {
+            val publishResult = if (remoteClientProtocol >= ClientProtocolVersion.DATA_STREAM_RPC.value) {
+                publishRpcRequestV2(destinationIdentity, requestId, method, payload, effectiveTimeout)
+            } else {
+                publishRpcRequestV1(destinationIdentity, requestId, method, payload, effectiveTimeout)
+            }
+
+            if (publishResult.isFailure) {
+                val cause = publishResult.exceptionOrNull()
+                val exception = cause as? RpcError
+                    ?: RpcError.BuiltinRpcError.SEND_FAILED.create(
+                        data = "Error while sending rpc request.",
+                        cause = cause,
+                    )
+                throw exception
+            }
+
             responseDeferred.await()
         } finally {
+            settled += requestId
             pendingAcks.remove(requestId)
             pendingResponses.remove(requestId)
             ackTimeoutJob.cancel()
@@ -188,7 +218,12 @@ class RpcClientManager @Inject constructor(
             }
             build()
         }
-        return rpcSendData(dataPacket)
+        val result = engine.sendData(dataPacket)
+        return if (result.isFailure) {
+            Result.failure(RpcError.BuiltinRpcError.SEND_FAILED.create(cause = result.exceptionOrNull()))
+        } else {
+            result
+        }
     }
 
     @CheckResult
@@ -213,6 +248,7 @@ class RpcClientManager @Inject constructor(
                 ),
             )
         } catch (e: Throwable) {
+            e.rethrowIfCancellationSignal() // a cancelled caller is not a failed send
             return Result.failure(e)
         }
         return useStreamSender(sender) {
@@ -221,24 +257,12 @@ class RpcClientManager @Inject constructor(
         }
     }
 
-    @CheckResult
-    private suspend fun rpcSendData(dataPacket: DataPacket): Result<Unit> {
-        val result = engine.sendData(dataPacket)
-        return if (result.isFailure) {
-            Result.failure(
-                RpcError.BuiltinRpcError.SEND_FAILED.create(cause = result.exceptionOrNull()),
-            )
-        } else {
-            result
-        }
-    }
-
     fun handleIncomingRpcAck(requestId: String) {
         val handler = pendingAcks.remove(requestId)
         if (handler != null) {
             handler.onResolve()
         } else {
-            LKLog.e { "Ack received for unexpected RPC request, id = $requestId" }
+            unexpected(requestId, "Ack", unexpectedAcks)
         }
     }
 
@@ -247,7 +271,7 @@ class RpcClientManager @Inject constructor(
         if (handler != null) {
             handler.onResolve(payload, null)
         } else {
-            LKLog.e { "Response received for unexpected RPC request, id = $requestId" }
+            unexpected(requestId, "Response", unexpectedResponses)
         }
     }
 
@@ -256,7 +280,7 @@ class RpcClientManager @Inject constructor(
         if (handler != null) {
             handler.onResolve(null, error)
         } else {
-            LKLog.e { "Error response received for unexpected RPC request, id = $requestId" }
+            unexpected(requestId, "Error response", unexpectedErrors)
         }
     }
 
@@ -275,7 +299,7 @@ class RpcClientManager @Inject constructor(
         // pending request.)
         val pending = pendingResponses[requestId]
         if (pending != null && pending.participantIdentity != fromIdentity) {
-            LKLog.w {
+            LKLog.w(null, telemetryMessage = "RPC response stream arrived from an unexpected sender") {
                 "RPC response stream for $requestId arrived from unexpected sender " +
                     "${fromIdentity.value}, expected ${pending.participantIdentity.value}. Ignoring."
             }
@@ -285,7 +309,7 @@ class RpcClientManager @Inject constructor(
         val payload = try {
             receiver.readAll().joinToString(separator = "")
         } catch (e: Throwable) {
-            LKLog.w(e) { "Error reading RPC response payload for $requestId" }
+            LKLog.w(e, telemetryMessage = "Error reading an RPC response payload") { "Error reading RPC response payload for $requestId" }
             handleIncomingRpcResponseFailure(
                 requestId,
                 RpcError.BuiltinRpcError.APPLICATION_ERROR.create(
@@ -360,4 +384,8 @@ class RpcClientManager @Inject constructor(
         val participantIdentity: Identity,
         val onResolve: (payload: String?, error: RpcError?) -> Unit,
     )
+
+    private companion object {
+        const val SETTLED_KEPT = 256
+    }
 }
