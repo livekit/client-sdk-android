@@ -2,4 +2,4 @@
 "client-sdk-android": patch
 ---
 
-Make `Room.connect` faster after `Room.prepareConnection`: the signal connection now uses the connection that `prepareConnection` opened, so it no longer waits for a new TCP and TLS handshake.
+Make `Room.connect` faster after `Room.prepareConnection`: the signal connection can reuse the connection that `prepareConnection` opened, and then skips the TCP and TLS handshakes.

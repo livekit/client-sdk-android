@@ -35,9 +35,16 @@ constructor(
     okHttpClient: OkHttpClient,
 ) : ConnectionWarmer {
     // OkHttp pools by address, which includes the protocols: match the signal WebSocket's HTTP/1.1.
-    private val okHttpClient = okHttpClient.newBuilder()
-        .protocols(listOf(Protocol.HTTP_1_1))
-        .build()
+    // Only a plain client that retries and speaks HTTP/1.1 is copied; any other is used as given.
+    private val okHttpClient =
+        if (okHttpClient.javaClass == OkHttpClient::class.java &&
+            okHttpClient.retryOnConnectionFailure &&
+            Protocol.HTTP_1_1 in okHttpClient.protocols
+        ) {
+            okHttpClient.newBuilder().protocols(listOf(Protocol.HTTP_1_1)).build()
+        } else {
+            okHttpClient
+        }
 
     @OptIn(ExperimentalCoroutinesApi::class)
     override suspend fun fetch(url: String): Response {

@@ -17,7 +17,9 @@
 package io.livekit.android.room.util
 
 import kotlinx.coroutines.runBlocking
+import okhttp3.Call
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -28,30 +30,29 @@ import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
-import org.junit.Before
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class ConnectionWarmerTest {
 
-    private lateinit var server: MockWebServer
-    private val client = OkHttpClient()
+    private val server = MockWebServer()
 
-    @Before
-    fun setup() {
-        server = MockWebServer()
-        server.start()
-    }
+    /** The address protocols of each connection a HEAD went out on. */
+    private val headProtocols = mutableListOf<List<Protocol>>()
+    private val client = OkHttpClient.Builder()
+        .addNetworkInterceptor { chain ->
+            if (chain.request().method == "HEAD") {
+                headProtocols += chain.connection()!!.route().address.protocols
+            }
+            chain.proceed(chain.request())
+        }
+        .build()
 
     @After
-    fun tearDown() {
-        client.dispatcher.executorService.shutdown()
-        client.connectionPool.evictAll()
-        server.shutdown()
-    }
+    fun tearDown() = server.shutdown()
 
-    private fun openWebSocket() {
+    private fun openWebSocket(client: OkHttpClient = this.client) {
         server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {}))
         val opened = CountDownLatch(1)
         val ws = client.newWebSocket(
@@ -82,8 +83,47 @@ class ConnectionWarmerTest {
         OkHttpConnectionWarmer(client).fetch(server.url("/").toString())
         openWebSocket()
 
+        assertEquals(listOf(listOf(Protocol.HTTP_1_1)), headProtocols)
         assertEquals("HEAD", server.takeRequest().method)
         assertEquals(0, server.takeRequest().sequenceNumber)
         assertEquals(2, server.requestCount)
+    }
+
+    @Test
+    fun clientWithoutRetriesKeepsItsOwnProtocolsForTheWarmUp() = runBlocking {
+        val noRetries = client.newBuilder().retryOnConnectionFailure(false).build()
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AT_END))
+        OkHttpConnectionWarmer(noRetries).fetch(server.url("/").toString())
+        // A stale warm connection with the WebSocket's address would fail this upgrade.
+        openWebSocket(noRetries)
+
+        assertEquals(listOf(client.protocols), headProtocols)
+        assertEquals("HEAD", server.takeRequest().method)
+        assertEquals(0, server.takeRequest().sequenceNumber)
+    }
+
+    @Test
+    fun clientSubclassStillMakesTheWarmUpCall() = runBlocking {
+        var calls = 0
+        val subclass = object : OkHttpClient() {
+            override fun newCall(request: Request): Call {
+                calls++
+                return super.newCall(request)
+            }
+        }
+        server.enqueue(MockResponse())
+        OkHttpConnectionWarmer(subclass).fetch(server.url("/").toString())
+
+        assertEquals(1, calls)
+    }
+
+    @Test
+    fun http2OnlyClientKeepsHttp2ForTheWarmUp() = runBlocking {
+        server.protocols = listOf(Protocol.H2_PRIOR_KNOWLEDGE)
+        val http2Only = client.newBuilder().protocols(listOf(Protocol.H2_PRIOR_KNOWLEDGE)).build()
+        server.enqueue(MockResponse())
+        OkHttpConnectionWarmer(http2Only).fetch(server.url("/").toString())
+
+        assertEquals(listOf(listOf(Protocol.H2_PRIOR_KNOWLEDGE)), headProtocols)
     }
 }
