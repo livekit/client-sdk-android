@@ -38,13 +38,11 @@ class ConnectionWarmerTest {
 
     private val server = MockWebServer()
 
-    /** The address protocols of each connection a HEAD went out on. */
+    /** The address protocols of each HEAD's connection. WebSocket calls skip network interceptors. */
     private val headProtocols = mutableListOf<List<Protocol>>()
     private val client = OkHttpClient.Builder()
         .addNetworkInterceptor { chain ->
-            if (chain.request().method == "HEAD") {
-                headProtocols += chain.connection()!!.route().address.protocols
-            }
+            headProtocols += chain.connection()!!.route().address.protocols
             chain.proceed(chain.request())
         }
         .build()
@@ -61,7 +59,7 @@ class ConnectionWarmerTest {
                 override fun onOpen(webSocket: WebSocket, response: Response) = opened.countDown()
             },
         )
-        assertTrue(opened.await(5, TimeUnit.SECONDS))
+        assertTrue("WebSocket did not open within 5 seconds", opened.await(5, TimeUnit.SECONDS))
         ws.cancel()
     }
 
