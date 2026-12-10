@@ -979,26 +979,13 @@ class LocalParticipantMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(s
     }
 
     @Test
-    fun publishDisabledFecProtection() = runTest {
-        room.videoTrackPublishDefaults = room.videoTrackPublishDefaults.copy(
-            simulcast = false,
-            fecProtection = FecProtection.Disabled,
-        )
+    fun publishWithoutFecProtectionDisablesFec() = runTest {
         connect()
 
         room.localParticipant.publishVideoTrack(track = createLocalTrack())
 
         val fecProtection = requireNotNull(getPublisherPeerConnection().transceivers.first().sender.parameters.fecProtection)
         assertEquals(RtpParameters.FecProtectionMode.DISABLED, fecProtection.mode)
-    }
-
-    @Test
-    fun publishWithoutFecProtectionKeepsSenderDefault() = runTest {
-        connect()
-
-        room.localParticipant.publishVideoTrack(track = createLocalTrack())
-
-        assertNull(getPublisherPeerConnection().transceivers.first().sender.parameters.fecProtection)
     }
 
     @Test
