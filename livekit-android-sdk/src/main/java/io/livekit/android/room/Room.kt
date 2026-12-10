@@ -460,6 +460,9 @@ constructor(
      * - perform DNS resolution and pre-warm the DNS cache
      * - establish TLS connection and cache TLS keys
      *
+     * The next [connect] to the same server can reuse that connection for its signal
+     * WebSocket, and then skips the TCP and TLS handshakes.
+     *
      * With LiveKit Cloud, it will also determine the best edge data center for
      * the current client to connect to if a token is provided.
      */

@@ -1,5 +1,5 @@
 /*
- * Copyright 2024 LiveKit, Inc.
+ * Copyright 2024-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -20,6 +20,7 @@ import io.livekit.android.util.executeAsync
 import io.livekit.android.util.toHttpUrl
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import javax.inject.Inject
@@ -31,8 +32,20 @@ interface ConnectionWarmer {
 class OkHttpConnectionWarmer
 @Inject
 constructor(
-    private val okHttpClient: OkHttpClient,
+    okHttpClient: OkHttpClient,
 ) : ConnectionWarmer {
+    // OkHttp pools by address, which includes the protocols: match the signal WebSocket's HTTP/1.1.
+    // Only a plain client that retries and speaks HTTP/1.1 is copied; any other is used as given.
+    private val okHttpClient =
+        if (okHttpClient.javaClass == OkHttpClient::class.java &&
+            okHttpClient.retryOnConnectionFailure &&
+            Protocol.HTTP_1_1 in okHttpClient.protocols
+        ) {
+            okHttpClient.newBuilder().protocols(listOf(Protocol.HTTP_1_1)).build()
+        } else {
+            okHttpClient
+        }
+
     @OptIn(ExperimentalCoroutinesApi::class)
     override suspend fun fetch(url: String): Response {
         val request = Request.Builder()
