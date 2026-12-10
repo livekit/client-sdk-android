@@ -139,30 +139,4 @@ internal data class ResamplerShader(
         GlUtil.checkNoGLES2Error("ResamplerShader.applyDownsampling")
         return textureFrameBuffer.textureId
     }
-
-    fun drawToViewport(
-        inputTexture: Int,
-        texMatrix: FloatArray,
-    ) {
-        shader.useProgram()
-
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-        ShaderUtil.loadCoordMatrix(
-            inPosLocation = inPosLocation,
-            inPosFloats = FULL_RECTANGLE_BUFFER,
-            inTcLocation = inTcLocation,
-            inTcFloats = FULL_RECTANGLE_TEXTURE_BUFFER,
-            texMatrixLocation = texMatrixLocation,
-            texMatrix = texMatrix,
-        )
-
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, inputTexture)
-        GLES20.glUniform1i(texture, 0)
-
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-
-        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
-        GlUtil.checkNoGLES2Error("ResamplerShader.drawToViewport")
-    }
 }

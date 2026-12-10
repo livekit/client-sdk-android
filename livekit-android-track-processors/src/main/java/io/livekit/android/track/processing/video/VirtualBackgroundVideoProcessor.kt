@@ -330,7 +330,7 @@ class VirtualBackgroundVideoProcessor(
             true,
         )
         backgroundTransformer.backgroundImage = resizedImage
-        lastRotatedBackground = resizedImage
+        lastRotatedBackground = if (resizedImage !== source) resizedImage else null
         if (previous != null && previous !== resizedImage && previous !== source) {
             previous.recycle()
         }
@@ -352,8 +352,8 @@ class VirtualBackgroundVideoProcessor(
         enabled = false
         lastMask.set(null)
         surfaceTextureHelper.stopListening()
-        eglRenderer.releaseEglSurface {}
-        // EglRenderer.release() invokes backgroundTransformer.release() on the render thread.
+        // EglRenderer.release() releases the drawer while the EGL context is still current,
+        // then detaches and destroys the EGL surface.
         eglRenderer.release()
         surface.release()
         surfaceTextureHelper.dispose()

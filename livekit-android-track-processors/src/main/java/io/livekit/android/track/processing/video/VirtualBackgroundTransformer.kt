@@ -53,6 +53,7 @@ class VirtualBackgroundTransformer(
     private lateinit var boxBlurShader: BlurShader
 
     private var bgTexture = 0
+    private var emptyMaskTexture = 0
 
     private lateinit var bgTextureFrameBuffers: Pair<GlTextureFrameBuffer, GlTextureFrameBuffer>
 
@@ -114,6 +115,7 @@ class VirtualBackgroundTransformer(
         boxBlurShader = createBoxBlurShader()
 
         bgTexture = GlUtil.generateTexture(GLES20.GL_TEXTURE_2D)
+        emptyMaskTexture = createEmptyMaskTexture()
 
         bgTextureFrameBuffers = GlTextureFrameBuffer(GLES20.GL_RGBA) to GlTextureFrameBuffer(GLES20.GL_RGBA)
 
@@ -147,15 +149,6 @@ class VirtualBackgroundTransformer(
             updateMaskFrameBuffer(it)
         }
 
-        if (!hasValidMask) {
-            GLES20.glViewport(viewportX, viewportY, viewportWidth, viewportHeight)
-            downSampler.drawToViewport(
-                inputTexture = oesTextureId,
-                texMatrix = texMatrix,
-            )
-            return
-        }
-
         val backgroundTexture: Int
 
         synchronized(backgroundImageStateLock) {
@@ -183,10 +176,18 @@ class VirtualBackgroundTransformer(
             }
         }
 
+        // When no valid mask is ready (initial frames or after rotation/camera switch), composite
+        // against a 1x1 all-background mask so unfiltered surroundings are never exposed.
+        val activeMaskTextureId = if (hasValidMask) {
+            finalMaskFrameBuffers[readMaskIndex].textureId
+        } else {
+            emptyMaskTexture
+        }
+
         compositeShader.renderComposite(
             backgroundTextureId = backgroundTexture,
             frameTextureId = oesTextureId,
-            maskTextureId = finalMaskFrameBuffers[readMaskIndex].textureId,
+            maskTextureId = activeMaskTextureId,
             viewportX = viewportX,
             viewportY = viewportY,
             viewportWidth = viewportWidth,
@@ -311,12 +312,42 @@ class VirtualBackgroundTransformer(
             GLES20.glDeleteTextures(1, intArrayOf(bgTexture), 0)
             bgTexture = 0
         }
+        if (emptyMaskTexture != 0) {
+            GLES20.glDeleteTextures(1, intArrayOf(emptyMaskTexture), 0)
+            emptyMaskTexture = 0
+        }
 
         anotherTempMaskFrameBuffer.release()
         tempMaskTextureFrameBuffer.release()
         finalMaskFrameBuffers.forEach {
             it.release()
         }
+    }
+
+    private fun createEmptyMaskTexture(): Int {
+        val texId = GlUtil.generateTexture(GLES20.GL_TEXTURE_2D)
+        val zeroPixel = ByteBuffer.allocateDirect(4).apply {
+            put(0)
+            put(0)
+            put(0)
+            put(0xFF.toByte())
+            flip()
+        }
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texId)
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D,
+            0,
+            GLES20.GL_RGBA,
+            1,
+            1,
+            0,
+            GLES20.GL_RGBA,
+            GLES20.GL_UNSIGNED_BYTE,
+            zeroPixel,
+        )
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+        return texId
     }
 
     companion object {
