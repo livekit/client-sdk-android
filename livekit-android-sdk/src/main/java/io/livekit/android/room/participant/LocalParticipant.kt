@@ -790,12 +790,14 @@ internal constructor(
 
             if (finalOptions is VideoTrackPublishOptions) {
                 // Set preferred video codec order
-                transceiver.sortVideoCodecPreferences(finalOptions.videoCodec, capabilitiesGetter)
+                // WebRTC does not protect simulcast senders with FlexFEC, so they don't offer it.
+                val isSimulcast = encodings.size > 1
+                transceiver.sortVideoCodecPreferences(finalOptions.videoCodec, capabilitiesGetter, removeFlexFec = isSimulcast)
                 (track as LocalVideoTrack).codec = finalOptions.videoCodec
 
                 transceiver.applySenderParameters(finalOptions.degradationPreference, trackSource, finalOptions.fecProtection)
-                if (encodings.size > 1 && finalOptions.fecProtection != FecProtection.Disabled) {
-                    LKLog.w { "fecProtection ${finalOptions.fecProtection} is ignored, WebRTC does not protect simulcast tracks with FlexFEC" }
+                if (isSimulcast && finalOptions.fecProtection != FecProtection.Disabled) {
+                    LKLog.w { "fecProtection ${finalOptions.fecProtection} is ignored, simulcast tracks do not offer FlexFEC" }
                 }
             }
 
@@ -1495,7 +1497,11 @@ internal constructor(
                     // A child's exception would fail this coroutine rather than reach the outer
                     // catch, so it's caught here too.
                     try {
-                        transceiver.sortVideoCodecPreferences(newOptions.videoCodec, capabilitiesGetter)
+                        transceiver.sortVideoCodecPreferences(
+                            newOptions.videoCodec,
+                            capabilitiesGetter,
+                            removeFlexFec = newEncodings.size > 1,
+                        )
                         simulcastTrack.sender = transceiver.sender
 
                         // The backup codec has its own sender, so it needs the same degradation
@@ -1825,7 +1831,8 @@ abstract class BaseVideoTrackPublishOptions {
      *
      * Repairs are only sent when FlexFEC was negotiated, which requires [io.livekit.android.LiveKit.enableFlexFec]
      * and a server with upstream FlexFEC enabled. WebRTC does not protect simulcast tracks with
-     * FlexFEC, so this only takes effect with [simulcast] set to false.
+     * FlexFEC, so a track with more than one simulcast layer does not offer `flexfec-03` and this
+     * only takes effect with [simulcast] set to false.
      *
      * ```
      * room.localParticipant.publishVideoTrack(

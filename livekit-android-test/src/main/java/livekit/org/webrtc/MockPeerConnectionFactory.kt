@@ -93,6 +93,12 @@ class MockPeerConnectionFactory : PeerConnectionFactory(1L) {
                     kind = MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO
                     parameters = mapOf("profile-id" to "0")
                 },
+                RtpCapabilities.CodecCapability().apply {
+                    name = "flexfec-03"
+                    mimeType = "video/flexfec-03"
+                    kind = MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO
+                    parameters = mapOf("repair-window" to "10000000")
+                },
             ),
             emptyList(),
         )

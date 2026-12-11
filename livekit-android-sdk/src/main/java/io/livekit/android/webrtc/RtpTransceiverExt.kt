@@ -1,5 +1,5 @@
 /*
- * Copyright 2023-2024 LiveKit, Inc.
+ * Copyright 2023-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -22,7 +22,18 @@ import livekit.org.webrtc.MediaStreamTrack
 import livekit.org.webrtc.RtpCapabilities
 import livekit.org.webrtc.RtpTransceiver
 
-internal fun RtpTransceiver.sortVideoCodecPreferences(targetCodec: String, capabilitiesGetter: CapabilitiesGetter) {
+/**
+ * Orders the video codec preferences so that [targetCodec] is offered first.
+ *
+ * With [removeFlexFec], `flexfec-03` is dropped so the sender does not offer FlexFEC at all.
+ * WebRTC does not protect simulcast senders with FlexFEC, so a sender with more than one
+ * encoding should not negotiate it.
+ */
+internal fun RtpTransceiver.sortVideoCodecPreferences(
+    targetCodec: String,
+    capabilitiesGetter: CapabilitiesGetter,
+    removeFlexFec: Boolean = false,
+) {
     val capabilities = capabilitiesGetter(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO)
     LKLog.v { "capabilities:" }
     capabilities.codecs.forEach { codec ->
@@ -35,6 +46,9 @@ internal fun RtpTransceiver.sortVideoCodecPreferences(targetCodec: String, capab
 
     for (codec in capabilities.codecs) {
         val mimeType = codec.mimeType.lowercase()
+        if (removeFlexFec && codec.name.lowercase() == FLEXFEC_CODEC_NAME) {
+            continue
+        }
         if (mimeType == "audio/opus") {
             matched.add(codec)
             continue
@@ -59,3 +73,5 @@ internal fun RtpTransceiver.sortVideoCodecPreferences(targetCodec: String, capab
     }
     setCodecPreferences(matched.plus(partialMatched).plus(unmatched))
 }
+
+private const val FLEXFEC_CODEC_NAME = "flexfec-03"
