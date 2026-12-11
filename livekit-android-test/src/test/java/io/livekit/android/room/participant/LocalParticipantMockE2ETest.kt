@@ -28,6 +28,8 @@ import io.livekit.android.room.DefaultsManager
 import io.livekit.android.room.RTCEngine
 import io.livekit.android.room.Room
 import io.livekit.android.room.RoomException
+import io.livekit.android.room.track.FecProtection
+import io.livekit.android.room.track.FecProtectionLevel
 import io.livekit.android.room.track.LocalVideoTrack
 import io.livekit.android.room.track.LocalVideoTrackOptions
 import io.livekit.android.room.track.ScreenSharePresets
@@ -68,6 +70,7 @@ import livekit.LivekitModels.DataPacket
 import livekit.LivekitRtc
 import livekit.LivekitRtc.SubscribedCodec
 import livekit.LivekitRtc.SubscribedQuality
+import livekit.org.webrtc.RtpCapabilities
 import livekit.org.webrtc.RtpParameters
 import livekit.org.webrtc.VideoSource
 import org.junit.Assert.assertEquals
@@ -960,6 +963,150 @@ class LocalParticipantMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(s
 
         assertEquals(preference, transceiver.sender.parameters.degradationPreference)
     }
+
+    @Test
+    fun publishFecProtection() = runTest {
+        room.videoTrackPublishDefaults = room.videoTrackPublishDefaults.copy(
+            simulcast = false,
+            fecProtection = FecProtection.Fixed(FecProtectionLevel.MEDIUM),
+        )
+        connect()
+
+        room.localParticipant.publishVideoTrack(track = createLocalTrack())
+
+        val fecProtection = requireNotNull(getPublisherPeerConnection().transceivers.first().sender.parameters.fecProtection)
+        assertEquals(RtpParameters.FecProtectionMode.FIXED, fecProtection.mode)
+        assertEquals(0.25, fecProtection.protectionFactor, 0.0)
+    }
+
+    @Test
+    fun publishWithoutFecProtectionDisablesFec() = runTest {
+        connect()
+
+        room.localParticipant.publishVideoTrack(track = createLocalTrack())
+
+        val fecProtection = requireNotNull(getPublisherPeerConnection().transceivers.first().sender.parameters.fecProtection)
+        assertEquals(RtpParameters.FecProtectionMode.DISABLED, fecProtection.mode)
+    }
+
+    @Test
+    fun backupCodecUsesSameFecProtectionAsPrimary() = runTest {
+        room.videoTrackPublishDefaults = room.videoTrackPublishDefaults.copy(
+            videoCodec = VideoCodec.VP9.codecName,
+            scalabilityMode = "L3T3",
+            backupCodec = BackupVideoCodec(codec = VideoCodec.VP8.codecName, simulcast = false),
+            fecProtection = FecProtection.Minimum(FecProtectionLevel.HIGH),
+        )
+
+        connect()
+        room.localParticipant.publishVideoTrack(track = createLocalTrack())
+
+        receiveSubscribedQualityUpdate(room.localParticipant.videoTrackPublications.first().first.sid)
+
+        val transceivers = getPublisherPeerConnection().transceivers
+        assertEquals(2, transceivers.size)
+
+        transceivers.forEach { transceiver ->
+            val fecProtection = requireNotNull(transceiver.sender.parameters.fecProtection)
+            assertEquals(RtpParameters.FecProtectionMode.MINIMUM, fecProtection.mode)
+            assertEquals(0.35, fecProtection.protectionFactor, 0.0)
+        }
+        // FlexFEC only protects a single stream, so the backup must not fall back to simulcast.
+        assertTrue(transceivers[1].sender.parameters.encodings.size <= 1)
+    }
+
+    @Test
+    fun backupCodecKeepsSimulcastByDefault() = runTest {
+        room.videoTrackPublishDefaults = room.videoTrackPublishDefaults.copy(
+            videoCodec = VideoCodec.VP9.codecName,
+            scalabilityMode = "L3T3",
+            backupCodec = BackupVideoCodec(codec = VideoCodec.VP8.codecName),
+        )
+
+        connect()
+        room.localParticipant.publishVideoTrack(track = createLocalTrack())
+
+        receiveSubscribedQualityUpdate(room.localParticipant.videoTrackPublications.first().first.sid)
+
+        val transceivers = getPublisherPeerConnection().transceivers
+        assertEquals(2, transceivers.size)
+        assertTrue(transceivers[1].sender.parameters.encodings.size > 1)
+    }
+
+    @Test
+    fun simulcastPublishDoesNotOfferFlexFec() = runTest {
+        connect()
+
+        room.localParticipant.publishVideoTrack(track = createLocalTrack())
+
+        val transceiver = getPublisherPeerConnection().transceivers.first()
+        assertTrue(transceiver.sender.parameters.encodings.size > 1)
+        Mockito.verify(transceiver).setCodecPreferences(argThat { codecs -> !codecs.hasFlexFec() })
+    }
+
+    @Test
+    fun singleStreamPublishOffersFlexFec() = runTest {
+        room.videoTrackPublishDefaults = room.videoTrackPublishDefaults.copy(simulcast = false)
+        connect()
+
+        room.localParticipant.publishVideoTrack(track = createLocalTrack())
+
+        val transceiver = getPublisherPeerConnection().transceivers.first()
+        Mockito.verify(transceiver).setCodecPreferences(argThat { codecs -> codecs.hasFlexFec() })
+    }
+
+    @Test
+    fun svcPublishOffersFlexFec() = runTest {
+        room.videoTrackPublishDefaults = room.videoTrackPublishDefaults.copy(
+            videoCodec = VideoCodec.VP9.codecName,
+            scalabilityMode = "L3T3",
+        )
+        connect()
+
+        room.localParticipant.publishVideoTrack(track = createLocalTrack())
+
+        val transceiver = getPublisherPeerConnection().transceivers.first()
+        Mockito.verify(transceiver).setCodecPreferences(argThat { codecs -> codecs.hasFlexFec() })
+    }
+
+    @Test
+    fun simulcastBackupCodecDoesNotOfferFlexFec() = runTest {
+        room.videoTrackPublishDefaults = room.videoTrackPublishDefaults.copy(
+            videoCodec = VideoCodec.VP9.codecName,
+            scalabilityMode = "L3T3",
+            backupCodec = BackupVideoCodec(codec = VideoCodec.VP8.codecName),
+        )
+
+        connect()
+        room.localParticipant.publishVideoTrack(track = createLocalTrack())
+
+        receiveSubscribedQualityUpdate(room.localParticipant.videoTrackPublications.first().first.sid)
+
+        val transceivers = getPublisherPeerConnection().transceivers
+        assertEquals(2, transceivers.size)
+        Mockito.verify(transceivers[0]).setCodecPreferences(argThat { codecs -> codecs.hasFlexFec() })
+        Mockito.verify(transceivers[1]).setCodecPreferences(argThat { codecs -> !codecs.hasFlexFec() })
+    }
+
+    @Test
+    fun singleStreamBackupCodecOffersFlexFec() = runTest {
+        room.videoTrackPublishDefaults = room.videoTrackPublishDefaults.copy(
+            videoCodec = VideoCodec.VP9.codecName,
+            scalabilityMode = "L3T3",
+            backupCodec = BackupVideoCodec(codec = VideoCodec.VP8.codecName, simulcast = false),
+        )
+
+        connect()
+        room.localParticipant.publishVideoTrack(track = createLocalTrack())
+
+        receiveSubscribedQualityUpdate(room.localParticipant.videoTrackPublications.first().first.sid)
+
+        val transceivers = getPublisherPeerConnection().transceivers
+        assertEquals(2, transceivers.size)
+        Mockito.verify(transceivers[1]).setCodecPreferences(argThat { codecs -> codecs.hasFlexFec() })
+    }
+
+    private fun List<RtpCapabilities.CodecCapability>.hasFlexFec() = any { it.name.lowercase() == "flexfec-03" }
 
     @Test
     fun publishCameraUsesDefaultDegradationPreference() = runTest {

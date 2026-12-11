@@ -51,6 +51,7 @@ import io.livekit.android.room.rpc.RpcClientManager
 import io.livekit.android.room.rpc.RpcManager
 import io.livekit.android.room.rpc.RpcServerManager
 import io.livekit.android.room.track.DataPublishReliability
+import io.livekit.android.room.track.FecProtection
 import io.livekit.android.room.track.FrameMetadataPublishOptions
 import io.livekit.android.room.track.LocalAudioTrack
 import io.livekit.android.room.track.LocalAudioTrackOptions
@@ -789,10 +790,15 @@ internal constructor(
 
             if (finalOptions is VideoTrackPublishOptions) {
                 // Set preferred video codec order
-                transceiver.sortVideoCodecPreferences(finalOptions.videoCodec, capabilitiesGetter)
+                // WebRTC does not protect simulcast senders with FlexFEC, so they don't offer it.
+                val isSimulcast = encodings.size > 1
+                transceiver.sortVideoCodecPreferences(finalOptions.videoCodec, capabilitiesGetter, removeFlexFec = isSimulcast)
                 (track as LocalVideoTrack).codec = finalOptions.videoCodec
 
-                transceiver.applyDegradationPreference(finalOptions.degradationPreference, trackSource)
+                transceiver.applySenderParameters(finalOptions.degradationPreference, trackSource, finalOptions.fecProtection)
+                if (isSimulcast && finalOptions.fecProtection != FecProtection.Disabled) {
+                    LKLog.w { "fecProtection ${finalOptions.fecProtection} is ignored, simulcast tracks do not offer FlexFEC" }
+                }
             }
 
             // PublisherTransportObserver.onRenegotiationNeeded() gets triggered automatically
@@ -1005,9 +1011,13 @@ internal constructor(
             LKLog.w { "Server requested different codec than specified backup. server: $videoCodec, specified: ${options.backupCodec?.codec}" }
         }
 
+        val backupCodec = options.backupCodec!!
         val backupOptions = options.copy(
             videoCodec = videoCodec.codecName,
-            videoEncoding = options.backupCodec!!.encoding,
+            videoEncoding = backupCodec.encoding,
+            // An SVC primary leaves simulcast on with a single encoding, so the backup's own
+            // setting is what keeps it to a single stream, which FlexFEC needs.
+            simulcast = options.simulcast && backupCodec.simulcast,
         )
         val backupEncodings = computeVideoEncodings(track.options.isScreencast, track.dimensions, backupOptions)
         return backupOptions to backupEncodings
@@ -1487,16 +1497,21 @@ internal constructor(
                     // A child's exception would fail this coroutine rather than reach the outer
                     // catch, so it's caught here too.
                     try {
-                        transceiver.sortVideoCodecPreferences(newOptions.videoCodec, capabilitiesGetter)
+                        transceiver.sortVideoCodecPreferences(
+                            newOptions.videoCodec,
+                            capabilitiesGetter,
+                            removeFlexFec = newEncodings.size > 1,
+                        )
                         simulcastTrack.sender = transceiver.sender
 
                         // The backup codec has its own sender, so it needs the same degradation
-                        // preference as the primary applied explicitly. Resolve the source the same
-                        // way the primary publish did, rather than reading it back off the
-                        // publication, so the two encoders can't disagree.
-                        transceiver.applyDegradationPreference(
+                        // preference and FEC protection as the primary applied explicitly. Resolve
+                        // the source the same way the primary publish did, rather than reading it
+                        // back off the publication, so the two encoders can't disagree.
+                        transceiver.applySenderParameters(
                             newOptions.degradationPreference,
                             resolveVideoTrackSource(track, newOptions),
+                            newOptions.fecProtection,
                         )
 
                         engine.negotiatePublisher()
@@ -1806,6 +1821,28 @@ abstract class BaseVideoTrackPublishOptions {
      */
     open val frameMetadata: FrameMetadataPublishOptions?
         get() = null
+
+    /**
+     * Proactive FlexFEC protection this client adds to the published track,
+     * [FecProtection.Disabled] by default.
+     *
+     * Repair packets are sent out of the track's own bitrate, so more protection leaves less
+     * bitrate for the video itself.
+     *
+     * Repairs are only sent when FlexFEC was negotiated, which requires [io.livekit.android.LiveKit.enableFlexFec]
+     * and a server with upstream FlexFEC enabled. WebRTC does not protect simulcast tracks with
+     * FlexFEC, so a track with more than one simulcast layer does not offer `flexfec-03` and this
+     * only takes effect with [simulcast] set to false.
+     *
+     * ```
+     * room.localParticipant.publishVideoTrack(
+     *     track,
+     *     VideoTrackPublishOptions(simulcast = false, fecProtection = FecProtection.Minimum(FecProtectionLevel.MEDIUM)),
+     * )
+     * ```
+     */
+    open val fecProtection: FecProtection
+        get() = FecProtection.Disabled
 }
 
 // Remember when adding any defaults to add it in the copy constructor of VideoTrackPublishOptions.
@@ -1818,6 +1855,7 @@ data class VideoTrackPublishDefaults(
     override val degradationPreference: RtpParameters.DegradationPreference? = null,
     override val simulcastLayers: List<VideoPreset>? = null,
     override val frameMetadata: FrameMetadataPublishOptions? = null,
+    override val fecProtection: FecProtection = FecProtection.Disabled,
 ) : BaseVideoTrackPublishOptions()
 
 data class VideoTrackPublishOptions(
@@ -1832,6 +1870,7 @@ data class VideoTrackPublishOptions(
     override val degradationPreference: RtpParameters.DegradationPreference? = null,
     override val simulcastLayers: List<VideoPreset>? = null,
     override val frameMetadata: FrameMetadataPublishOptions? = null,
+    override val fecProtection: FecProtection = FecProtection.Disabled,
 ) : BaseVideoTrackPublishOptions(), TrackPublishOptions {
     constructor(
         name: String? = null,
@@ -1850,6 +1889,7 @@ data class VideoTrackPublishOptions(
         degradationPreference = base.degradationPreference,
         simulcastLayers = base.simulcastLayers,
         frameMetadata = base.frameMetadata,
+        fecProtection = base.fecProtection,
     )
 
     fun createBackupOptions(): VideoTrackPublishOptions? {
@@ -1857,6 +1897,7 @@ data class VideoTrackPublishOptions(
             copy(
                 videoCodec = backupCodec!!.codec,
                 videoEncoding = backupCodec.encoding,
+                simulcast = simulcast && backupCodec.simulcast,
             )
         } else {
             null
@@ -1864,6 +1905,12 @@ data class VideoTrackPublishOptions(
     }
 }
 
+/**
+ * A codec published alongside the primary codec for subscribers that cannot decode it.
+ *
+ * @property simulcast whether the backup codec is sent with simulcast layers; it is only used
+ * when the primary publish options also enable simulcast.
+ */
 data class BackupVideoCodec(
     val codec: String = "vp8",
     val encoding: VideoEncoding? = null,
@@ -2049,7 +2096,7 @@ private fun getDefaultDegradationPreference(source: Track.Source): RtpParameters
 
 /**
  * Applies [preference] to this transceiver's sender, falling back to the
- * source-based default from [getDefaultDegradationPreference].
+ * source-based default from [getDefaultDegradationPreference], and [fecProtection].
  *
  * Degradation preference is a property of the sender, not of the track, so every
  * sender feeding from a track needs it applied separately. In particular the backup
@@ -2057,12 +2104,14 @@ private fun getDefaultDegradationPreference(source: Track.Source): RtpParameters
  * libwebrtc resolve a preference implicitly from the native source's is_screencast
  * flag, diverging from the primary encoder.
  */
-private fun RtpTransceiver.applyDegradationPreference(
+private fun RtpTransceiver.applySenderParameters(
     preference: RtpParameters.DegradationPreference?,
     source: Track.Source,
+    fecProtection: FecProtection,
 ) {
     val rtpParameters = sender.parameters
     rtpParameters.degradationPreference = preference ?: getDefaultDegradationPreference(source)
+    rtpParameters.fecProtection = fecProtection.toRtpFecProtection()
     sender.parameters = rtpParameters
 }
 
