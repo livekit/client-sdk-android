@@ -18,6 +18,7 @@ package io.livekit.android.room.util
 
 import kotlinx.coroutines.runBlocking
 import okhttp3.Call
+import okhttp3.CertificatePinner
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
@@ -27,6 +28,8 @@ import okhttp3.WebSocketListener
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.SocketPolicy
+import okhttp3.tls.HandshakeCertificates
+import okhttp3.tls.HeldCertificate
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -73,6 +76,28 @@ class ConnectionWarmerTest {
         // The sequence number counts requests on one connection: 1 means the warmed one was reused.
         assertEquals(1, server.takeRequest().sequenceNumber)
         assertEquals(2, server.requestCount)
+    }
+
+    @Test
+    fun secureWebSocketReusesTheWarmedConnection() = runBlocking {
+        val certificate = HeldCertificate.Builder().addSubjectAlternativeName(server.hostName).build()
+        server.useHttps(HandshakeCertificates.Builder().heldCertificate(certificate).build().sslSocketFactory(), false)
+        server.protocols = listOf(Protocol.HTTP_2, Protocol.HTTP_1_1)
+        val trusted = HandshakeCertificates.Builder().addTrustedCertificate(certificate.certificate).build()
+        val tlsClient = client.newBuilder()
+            .sslSocketFactory(trusted.sslSocketFactory(), trusted.trustManager)
+            .certificatePinner(
+                CertificatePinner.Builder().add(server.hostName, CertificatePinner.pin(certificate.certificate)).build(),
+            )
+            .build()
+        server.enqueue(MockResponse())
+        OkHttpConnectionWarmer(tlsClient).fetch(server.url("/").toString().replaceFirst("http", "ws")).use {
+            assertEquals(Protocol.HTTP_1_1, it.protocol)
+        }
+        openWebSocket(tlsClient)
+
+        assertEquals("HEAD", server.takeRequest().method)
+        assertEquals(1, server.takeRequest().sequenceNumber)
     }
 
     @Test
