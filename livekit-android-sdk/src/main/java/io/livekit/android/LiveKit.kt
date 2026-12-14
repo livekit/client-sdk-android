@@ -72,7 +72,8 @@ object LiveKit {
      * [io.livekit.android.room.participant.BaseVideoTrackPublishOptions.fecProtection].
      * Disabled by default.
      *
-     * Receiving needs no switch: WebRTC always accepts `flexfec-03` on subscribed video tracks, see
+     * This setting does not affect receiving: subscribed video tracks can always negotiate
+     * `flexfec-03` and receive repair packets, which are requested per track with
      * [io.livekit.android.room.track.RemoteTrackPublication.setFecProtection].
      *
      * This is a process-wide WebRTC setting, so it must be set before the first [Room] is

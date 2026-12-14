@@ -220,9 +220,9 @@ class RemoteTrackPublication(
      * cost of extra bandwidth. The protection changes without renegotiation, and is applied even
      * when the track's quality is managed by adaptive stream.
      *
-     * Repairs are only sent when the server has downstream FlexFEC enabled and FlexFEC was
-     * negotiated, which requires [io.livekit.android.LiveKit.enableFlexFec]. Otherwise the request
-     * has no effect.
+     * Repairs are only sent when the server has downstream FlexFEC enabled; otherwise the request
+     * has no effect. Receiving does not depend on [io.livekit.android.LiveKit.enableFlexFec], which
+     * only controls sending FlexFEC for published video.
      *
      * ```
      * publication.setFecProtection(FecProtection.Minimum(FecProtectionLevel.MEDIUM))
