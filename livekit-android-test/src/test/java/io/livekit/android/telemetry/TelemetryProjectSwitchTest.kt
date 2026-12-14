@@ -280,9 +280,12 @@ class TelemetryProjectSwitchTest : MockE2ETest() {
             val spanA = checkNotNull(component.rtcEngine().connectSpan)
             room.disconnect()
             assertTrue("the app's disconnect ends A", spanA.isEnded())
-            jobs.take().run()
             val callerB = launch(start = CoroutineStart.UNDISPATCHED) { runCatching { room.connect("wss://${a.host}", a.token) } }
             try {
+                // B can suspend joining A's cancelled scope. Finish A's queued job, keeping its
+                // caller held in dispatch until B has enqueued its own connect job.
+                jobs.take().run()
+                awaitCondition(message = "attempt B dispatched") { jobs.isNotEmpty() }
                 val spanB = checkNotNull(component.rtcEngine().connectSpan)
                 assertTrue("B is its own attempt", spanB !== spanA && !spanB.isEnded())
                 release.countDown()

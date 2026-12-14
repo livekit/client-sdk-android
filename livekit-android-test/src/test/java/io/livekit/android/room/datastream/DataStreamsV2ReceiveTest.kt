@@ -289,23 +289,19 @@ class DataStreamsV2ReceiveTest : BaseTest() {
         assertEquals("stream-2", textStreams.first().first.info.id)
     }
 
-    /**
-     * The inline stream above is complete on arrival and never registers as open. A chunked one
-     * does, and stays open -- accumulating the sender's chunks in the core -- until its reader is
-     * released. The core notices on the next chunk it tries to hand over; the delegate that
-     * releases it runs on the core's forwarding task rather than its run loop, so which chunk that
-     * is is not fixed and this feeds several.
-     */
     @Test
     fun aChunkedStreamOnAnUnhandledTopicIsReleased() = runTest {
-        dataStreams.handleIncoming(header(text = true, totalLength = 100, topic = "other-topic"))
+        dataStreams.handleIncoming(header(text = true, topic = "other-topic"))
+
+        // Open callbacks run in order. When the control's handler receives its reader, the
+        // unhandled callback has returned. Only the control should still be open.
+        val controlId = "handled-stream"
+        dataStreams.handleIncoming(header(text = true, streamId = controlId))
+        assertEquals(controlId, awaitTextStream().info.id)
         assertEquals(1uL, dataStreams.openStreamCount())
 
-        var index = 0L
-        while (index < 10 && dataStreams.openStreamCount() != 0uL) {
-            dataStreams.handleIncoming(chunk("x".toByteArray(), index = index++))
-        }
-
+        // The unhandled stream receives neither another chunk nor a trailer.
+        dataStreams.handleIncoming(trailer(streamId = controlId))
         assertEquals(0uL, dataStreams.openStreamCount())
     }
 
