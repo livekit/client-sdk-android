@@ -20,6 +20,7 @@ import android.app.Application
 import androidx.test.core.app.ApplicationProvider
 import com.google.protobuf.CodedInputStream
 import com.google.protobuf.WireFormat
+import io.livekit.android.ConnectOptions
 import io.livekit.android.audio.AudioHandler
 import io.livekit.android.events.RoomEvent
 import io.livekit.android.room.ReconnectType
@@ -33,6 +34,7 @@ import io.livekit.android.test.mock.MockRtpReceiver
 import io.livekit.android.test.mock.TestData
 import io.livekit.android.test.mock.createMediaStreamId
 import io.livekit.android.test.mock.room.track.createMockLocalAudioTrack
+import io.livekit.android.test.util.toDataChannelBuffer
 import io.livekit.android.util.LKLog
 import io.livekit.android.util.LoggingLevel
 import io.livekit.android.util.flow
@@ -41,14 +43,19 @@ import io.livekit.ffi.telemetryFlush
 import io.livekit.ffi.telemetryStats
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.withContext
+import livekit.LivekitModels.DataPacket
+import livekit.LivekitModels.DataStream
 import livekit.LivekitRtc
 import livekit.org.webrtc.RTCStats
 import livekit.org.webrtc.RTCStatsReport
@@ -69,6 +76,7 @@ import uniffi.livekit_telemetry.TelemetryResource
 import uniffi.livekit_telemetry.TelemetryTransport
 import java.net.URI
 import java.util.Base64
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -111,6 +119,70 @@ class TelemetryProjectSwitchTest : MockE2ETest() {
             val sdk = TelemetryResource(Sdk.ANDROID, "test", "android", "test", "test")
             telemetryConfigure(TelemetryConfig(sdk = sdk, storageDir = Telemetry.storageDirectory(app).path), transport, emptyList())
             Telemetry.installed = true
+        }
+    }
+
+    @Test
+    fun aStreamHandlerFinishingAfterRoomReuseOnlyLogsLocally() = runTest {
+        val a = projects[6]
+        val b = projects[7]
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val local = CopyOnWriteArrayList<Throwable?>()
+        val logger = LKLog.logger
+        val level = LKLog.loggingLevel
+        val previous = IllegalStateException("previous handler")
+        val current = IllegalStateException("current handler")
+        LKLog.logger = object : LKLog.Logger {
+            override fun log(priority: LoggingLevel, t: Throwable?, message: String) {
+                if (priority == LoggingLevel.ERROR && message == "Unhandled exception when invoking stream handler!") local += t
+            }
+        }
+        LKLog.loggingLevel = LoggingLevel.ERROR
+        try {
+            room.registerTextStreamHandler("test") { reader, _ ->
+                if (reader.info.id == "old") {
+                    entered.countDown()
+                    check(resume.await(15, TimeUnit.SECONDS))
+                    throw previous
+                }
+                throw current
+            }
+            fun sendHeader(id: String) {
+                val header = DataStream.Header.newBuilder().setStreamId(id).setTopic("test").setTextHeader(DataStream.TextHeader.getDefaultInstance())
+                val packet = DataPacket.newBuilder().setParticipantIdentity(TestData.REMOTE_PARTICIPANT.identity).setStreamHeader(header).build()
+                val channel = openIncomingDataChannel()
+                channel.simulateBufferReceived(packet.toDataChannelBuffer())
+                val trailer = packet.toBuilder().setStreamTrailer(DataStream.Trailer.newBuilder().setStreamId(id)).build()
+                channel.simulateBufferReceived(trailer.toDataChannelBuffer())
+            }
+            val options = ConnectOptions(singlePeerConnection = singlePeerConnection)
+            connectTo(a, event = false, options = options) { joinAs(a, others = true) }
+            connectPeerConnection()
+            sendHeader("old")
+            awaitCondition(message = "A's stream handler entered") { entered.count == 0L }
+            room.disconnect()
+            awaitEndedSession()
+            connectTo(b, event = false, options = options) { joinAs(b, others = true) }
+            connectPeerConnection()
+            resume.countDown()
+            sendHeader("current")
+            awaitCondition(message = "both app diagnostics arrived") { local.size == 2 }
+            // The console callback precedes export. Wait for the handler jobs before flushing.
+            val streams = Room::class.java.getDeclaredField("dataStreams").apply { isAccessible = true }.get(room)
+            val workers = streams.javaClass.getDeclaredField("coroutineScope").apply { isAccessible = true }.get(streams) as CoroutineScope
+            val jobs = workers.coroutineContext.job.children.toList()
+            jobs.joinAll()
+            room.disconnect()
+            flush()
+            assertEquals(setOf(previous, current), local.toSet())
+            fun failures(p: Project) = synchronized(p.records) { p.records.filter { it.body == "Stream handler failed" }.map { it.identity } }
+            assertEquals(emptyList<Pair<String?, String?>>(), failures(a))
+            assertEquals(listOf(b.identity), failures(b))
+        } finally {
+            resume.countDown()
+            LKLog.logger = logger
+            LKLog.loggingLevel = level
         }
     }
 
@@ -376,9 +448,15 @@ class TelemetryProjectSwitchTest : MockE2ETest() {
     }
 
     /** Starts [Room.connect] to [project], records an event while it is connecting, then lets [server] answer. */
-    private suspend fun TestScope.connectTo(project: Project, fails: Boolean = false, event: Boolean = true, server: suspend () -> Unit) {
+    private suspend fun TestScope.connectTo(
+        project: Project,
+        fails: Boolean = false,
+        event: Boolean = true,
+        options: ConnectOptions = ConnectOptions(),
+        server: suspend () -> Unit,
+    ) {
         val job = coroutineRule.scope.launch {
-            val result = runCatching { room.connect("wss://${project.host}", project.token) }
+            val result = runCatching { room.connect("wss://${project.host}", project.token, options) }
             assertEquals("connect to ${project.host} fails: $result", fails, result.isFailure)
         }
         room::state.flow.first { it == Room.State.CONNECTING }
@@ -401,7 +479,7 @@ class TelemetryProjectSwitchTest : MockE2ETest() {
 
 /** The pipeline's state: one per JVM, as the pipeline is. */
 private var configured = false
-private val projects = listOf(Project("a"), Project("b"), Project("cancel"), Project("stats"), Project("stop"), Project("leave"))
+private val projects = listOf(Project("a"), Project("b"), Project("cancel"), Project("stats"), Project("stop"), Project("leave"), Project("oldstream"), Project("newstream"))
 private val misrouted = mutableListOf<String>()
 
 private class Project(val key: String) {

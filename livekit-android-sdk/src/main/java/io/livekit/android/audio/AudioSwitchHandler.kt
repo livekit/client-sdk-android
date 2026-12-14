@@ -66,10 +66,9 @@ constructor(private val context: Context) : AudioHandler {
             override fun invoke(audioDevices: List<AudioDevice>, selectedAudioDevice: AudioDevice?) {
                 @Suppress("DEPRECATION")
                 audioDeviceChangeListener?.invoke(audioDevices, selectedAudioDevice)
-                synchronized(audioDeviceChangeListeners) {
-                    for (listener in audioDeviceChangeListeners) {
-                        listener.invoke(audioDevices, selectedAudioDevice)
-                    }
+                val snapshot = synchronized(audioDeviceChangeListeners) { audioDeviceChangeListeners.toList() }
+                for (listener in snapshot) {
+                    listener.invoke(audioDevices, selectedAudioDevice)
                 }
             }
         }
@@ -89,10 +88,9 @@ constructor(private val context: Context) : AudioHandler {
         AudioManager.OnAudioFocusChangeListener { focusChange ->
             @Suppress("DEPRECATION")
             onAudioFocusChangeListener?.onAudioFocusChange(focusChange)
-            synchronized(onAudioFocusChangeListeners) {
-                for (listener in onAudioFocusChangeListeners) {
-                    listener.onAudioFocusChange(focusChange)
-                }
+            val snapshot = synchronized(onAudioFocusChangeListeners) { onAudioFocusChangeListeners.toList() }
+            for (listener in snapshot) {
+                listener.onAudioFocusChange(focusChange)
             }
         }
     }

@@ -363,7 +363,7 @@ Telemetry records can contain:
 - WebRTC quality statistics per track, for example bitrate, packet loss, jitter, round-trip time, frame rate, freezes and audio level. The audio level is a measured number, not a recording.
 - Device state: thermal status, battery saver (power save mode), battery percentage and charging status, memory pressure (trim level), and foreground or background state.
 - Network type, audio route changes, audio focus interruptions, and camera and microphone capture failures, including a missing permission.
-- Warning and error logs from the SDK, with their source file, line and function. For error logs from WebRTC, only that an error occurred, never where or its text. On Android, the SDK does not collect the Rust core's own warning and error logs.
+- Warning and error logs from the SDK, with the file, line and function available in the runtime stack frame. In minified builds these locations can be obfuscated or absent. For error logs from WebRTC, only that an error occurred, never where or its text. On Android, the SDK does not collect the Rust core's own warning and error logs.
 - SDK version, OS name and version, and device manufacturer and model.
 - Identifiers: room name and room ID, local participant identity and ID, remote participant identities, track IDs, and session and trace IDs.
 - Custom events and attributes that your app supplies with `Room.emitTelemetryEvent(name, attributes)` and `Room.setTelemetryAttribute(key, value)`, unchanged.
@@ -374,7 +374,7 @@ The SDK keeps telemetry in the app's cache directory (`cacheDir/livekit-telemetr
 
 To turn telemetry off, call `LiveKit.disableTelemetry()`. The SDK does not remember this choice. Call it at every launch before you create a `Room`, for example in `Application.onCreate()`. When the call returns, collection stops in all Rooms, including existing ones. You cannot turn telemetry on again in that process. The SDK then starts to delete pending telemetry in the background, including cached files from earlier launches. The call does not wait for this deletion and does not report its result. Creating a `Room` does not wait for it either. The deletion can fail, and then files can stay on the device. The SDK gets an Android `Context` from `LiveKit.create` or `LiveKit.init`. If you opt out before that, the SDK starts to delete the cache of earlier launches when it gets one. An upload already in progress can still reach the server. The SDK cannot recall data that it already sent. `LiveKit.loggingLevel` does not turn telemetry off.
 
-Telemetry adds no Android permissions. It uses the `INTERNET` permission that the SDK already declares. `INTERNET` is a normal permission. Android grants it at install time and shows no permission prompt for it.
+Telemetry adds no Android permissions. It uses the SDK’s existing `INTERNET` permission to upload and `ACCESS_NETWORK_STATE` to observe connectivity. Android grants both at install time.
 
 Google Play requires your app's Data safety form to include data that SDKs in your app collect and share. Google explains the rules in [Data safety section](https://support.google.com/googleplay/android-developer/answer/10787469). Complete the form with this section, your own configuration and your agreement with LiveKit. Google does not classify data for you. The table shows the Data safety types to consider.
 

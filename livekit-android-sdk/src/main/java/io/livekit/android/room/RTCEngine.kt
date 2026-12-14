@@ -1660,8 +1660,10 @@ internal constructor(
             else -> {
                 close()
                 // A replaced attempt's LEAVE still ends the session, as before, but its reason is not this session's.
-                val number = if (client.isCurrentAttempt()) leave.reason.number else LivekitModels.DisconnectReason.UNKNOWN_REASON_VALUE
-                disconnectReasonForTelemetry = guarded { telemetryDisconnectReason(number) }
+                disconnectReasonForTelemetry = guarded {
+                    val number = if (client.isCurrentAttempt()) leave.reasonValue else LivekitModels.DisconnectReason.UNKNOWN_REASON_VALUE
+                    telemetryDisconnectReason(number)
+                }
                 val disconnectReason = leave.reason.convert()
                 listener?.onEngineDisconnected(disconnectReason)
             }

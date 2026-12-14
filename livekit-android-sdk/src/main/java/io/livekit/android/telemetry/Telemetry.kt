@@ -133,7 +133,7 @@ internal object Telemetry {
         if (disabled) return null
         if (installed == null) {
             synchronized(this) {
-                if (installed == null) configure(context)
+                if (!disabled && installed == null) configure(context)
             }
         }
         return if (active) guarded { telemetryScope() } else null

@@ -209,6 +209,43 @@ class TelemetryMockE2ETest : MockE2ETest() {
         val marker = UUID.randomUUID().toString()
         val secret = UUID.randomUUID().toString()
         val traceId = checkNotNull(room.telemetryScope).traceId()
+        val unknownSid = "TR_unknown_$marker"
+        connectAndResume(marker, secret)
+        publishAndSubscribe(secret)
+        val refusedTraces = exerciseDiagnostics(marker, secret, unknownSid)
+
+        room.disconnect()
+        component.rtcEngine().onTrickle(IceCandidate("0", 0, secret), LivekitRtc.SignalTarget.SUBSCRIBER)
+        assertEquals(listOf(LoggingLevel.WARN), synchronized(appLog) { appLog.filter { "received candidate for SUBSCRIBER when" in it.second }.map { it.first } })
+        // The device state is pushed from the instrument's own dispatcher: wait until it has shipped.
+        val otlp = flushed { file -> file.logs.any { it.eventName == "lk.device.thermal.changed" } }
+        // The pipeline's own account, for a run whose records did not all arrive.
+        val diagnostics = telemetryDiagnostics()
+        println("telemetry: $diagnostics")
+        expectCameraBindFailures(secret, otlp)
+        val spans = otlp.spans.filter { it.traceId == traceId }
+        val logs = otlp.logs.filter { it.traceId == traceId }
+
+        expectCallSpans(spans, logs)
+        expectMediaWindows(logs, marker)
+        val processTrace = expectSessionLogs(otlp, logs, traceId, marker, unknownSid)
+        expectDeviceEvents(otlp, processTrace, diagnostics.toString())
+        expectDiagnostics(otlp, logs, traceId, marker, secret, refusedTraces)
+        expectBridges(otlp, marker, secret, processTrace)
+        expectPublishFailures(otlp, spans, traceId)
+        assertFalse("app text never reaches the collector", capture.readText().contains(secret))
+        for (address in listOf("198.51.100.7", "192.0.2.16")) {
+            assertFalse("no network address reaches the collector: $address", capture.readText().contains(address))
+        }
+
+        val stats = checkNotNull(telemetryStats())
+        assertEquals("the whole call shipped", 0uL, stats.dropped)
+
+        expectOptOut(marker, secret)
+        assertFalse("the custom track name never reaches the collector", capture.readText().contains(FRAME_METADATA_TRACK_NAME))
+    }
+
+    private suspend fun TestScope.connectAndResume(marker: String, secret: String) {
         room.setReconnectionType(ReconnectType.FORCE_SOFT_RECONNECT)
         postDeviceChanges()
 
@@ -241,7 +278,9 @@ class TelemetryMockE2ETest : MockE2ETest() {
         reconnectWebsocket()
         connectPeerConnection()
         testScheduler.advanceUntilIdle()
+    }
 
+    private suspend fun TestScope.publishAndSubscribe(secret: String) {
         // Publish a mock microphone: the server's TrackPublished answer completes the request.
         // The mock server answers an AddTrack at once: held back here, so the first publish is pending.
         val holdAddTrack: (LivekitRtc.SignalRequest) -> Boolean = { it.hasAddTrack() }
@@ -274,10 +313,11 @@ class TelemetryMockE2ETest : MockE2ETest() {
         Thread.sleep(2500) // first media, at the core's 1 s polls
         setMediaCounters(received = 2400, sent = 2000)
         Thread.sleep(2500)
+    }
 
+    private suspend fun TestScope.exerciseDiagnostics(marker: String, secret: String, unknownSid: String): List<String> {
         // A Room handler's warning with no span in flight lands in the Room's session: the server
         // unpublishes a track we never had. Outside any Room it is the process's.
-        val unknownSid = "TR_unknown_$marker"
         simulateMessageFromServer(
             LivekitRtc.SignalResponse.newBuilder()
                 .setTrackUnpublished(LivekitRtc.TrackUnpublishedResponse.newBuilder().setTrackSid(unknownSid))
@@ -301,17 +341,16 @@ class TelemetryMockE2ETest : MockE2ETest() {
             testScheduler.runCurrent()
         }
         // An app-supplied track can be published with metadata without an SDK stamping processor.
-        val trackName = "LK_TEST_FRAME_METADATA_TRACK_CANARY"
         val customVideo = component.localVideoTrackFactory().create(
             MockVideoCapturer(),
             MockVideoSource(),
-            trackName,
+            FRAME_METADATA_TRACK_NAME,
             LocalVideoTrackOptions(),
             MockVideoStreamTrack(),
             null,
         )
         assertTrue(room.localParticipant.publishVideoTrack(customVideo, VideoTrackPublishOptions(frameMetadata = FrameMetadataPublishOptions(timestamp = true))))
-        val localWarning = "Track $trackName has no frame metadata stamping processor; only values set on its frames will be sent."
+        val localWarning = "Track $FRAME_METADATA_TRACK_NAME has no frame metadata stamping processor; only values set on its frames will be sent."
         assertEquals(listOf(LoggingLevel.WARN to "$localWarning null"), synchronized(appLog) { appLog.filter { localWarning in it.second } })
 
         val refusedTraces = appTextCanaries(marker, secret)
@@ -329,19 +368,10 @@ class TelemetryMockE2ETest : MockE2ETest() {
             assertTrue("the app's logger keeps the $detail detail: $appLog", synchronized(appLog) { appLog.any { "$secret $detail" in it.second } })
         }
         room.emitTelemetryEvent("e2e.checkpoint", mapOf("e2e.marker" to marker))
+        return refusedTraces
+    }
 
-        room.disconnect()
-        component.rtcEngine().onTrickle(IceCandidate("0", 0, secret), LivekitRtc.SignalTarget.SUBSCRIBER)
-        assertEquals(listOf(LoggingLevel.WARN), synchronized(appLog) { appLog.filter { "received candidate for SUBSCRIBER when" in it.second }.map { it.first } })
-        // The device state is pushed from the instrument's own dispatcher: wait until it has shipped.
-        val otlp = flushed { file -> file.logs.any { it.eventName == "lk.device.thermal.changed" } }
-        // The pipeline's own account, for a run whose records did not all arrive.
-        val diagnostics = telemetryDiagnostics()
-        println("telemetry: $diagnostics")
-        expectCameraBindFailures(secret, otlp)
-        val spans = otlp.spans.filter { it.traceId == traceId }
-        val logs = otlp.logs.filter { it.traceId == traceId }
-
+    private fun expectCallSpans(spans: List<OtlpFile.Span>, logs: List<OtlpFile.Log>) {
         // Connect: one span with the required checkpoints; the reconnect is its own span.
         val connect = spans.single("lk.connect")
         val checkpoints = listOf("ws_open", "signal", "join_recv", "pc_created", "engine", "pc_connected", "room_connected")
@@ -374,7 +404,9 @@ class TelemetryMockE2ETest : MockE2ETest() {
         // The announced camera never arrives: its intent is a span too, ended by the disconnect.
         val video = checkNotNull(subscribes[TestData.REMOTE_VIDEO_TRACK.sid]) { "${subscribes.keys}" }
         assertEquals(video.attributes.toString(), "cancelled", video.attributes["lk.outcome"])
+    }
 
+    private fun expectMediaWindows(logs: List<OtlpFile.Log>, marker: String) {
         // RTC windows, each track in its direction: the inbound counters as reported, the outbound
         // growth between the two polls, over a window measured in seconds.
         val windows = logs.filter { it.eventName == "lk.rtc.stats.sample" }
@@ -388,7 +420,9 @@ class TelemetryMockE2ETest : MockE2ETest() {
             assertTrue("$direction windows: ${track.map { it.attributes["lk.rtc.window_ms"] }}", track.all { it.attributes["lk.rtc.window_ms"]!!.toLong() in 1..60_000 })
         }
         assertTrue("windows carry the correlation attribute", windows.all { it.attributes["app.call_id"] == marker })
+    }
 
+    private fun expectSessionLogs(otlp: OtlpFile, logs: List<OtlpFile.Log>, traceId: String, marker: String, unknownSid: String): String {
         // App data and SDK records.
         assertTrue(logs.any { it.eventName == "custom.e2e.checkpoint" && it.attributes["e2e.marker"] == marker && it.attributes["app.call_id"] == marker })
         assertFalse(otlp.logs.any { it.attributes["app.removed"] != null })
@@ -407,11 +441,14 @@ class TelemetryMockE2ETest : MockE2ETest() {
         // The session ends once, never on a reconnect.
         val ended = logs.filter { it.eventName == "lk.room.disconnected" }
         assertEquals(ended.map { it.attributes }.toString(), listOf("CLIENT_INITIATED"), ended.map { it.attributes["lk.disconnect_reason"] })
+        return process.traceId
+    }
 
+    private fun expectDeviceEvents(otlp: OtlpFile, processTrace: String, diagnostics: String) {
         // Device: the state's initial values, what Robolectric can drive, and what it can only post.
         // Only this process's session (the marker's trace) from an Android SDK: another producer
         // writing to the same collector, Android or not, cannot satisfy these.
-        val device = otlp.logs.filter { it.eventName.startsWith("lk.device.") && it.traceId == process.traceId && it.resource["service.name"] == ANDROID }
+        val device = otlp.logs.filter { it.eventName.startsWith("lk.device.") && it.traceId == processTrace && it.resource["service.name"] == ANDROID }
         for (event in listOf("thermal", "low_power", "network", "battery", "memory", "app_state").map { "lk.device.$it.changed" } + DEVICE_EVENTS) {
             assertTrue("$event: ${device.map { it.eventName }} ($diagnostics)", device.any { it.eventName == event })
         }
@@ -435,6 +472,9 @@ class TelemetryMockE2ETest : MockE2ETest() {
             ),
             captures,
         )
+    }
+
+    private fun expectDiagnostics(otlp: OtlpFile, logs: List<OtlpFile.Log>, traceId: String, marker: String, secret: String, refusedTraces: List<String>) {
         // The canary: a stable message with its severity and the Room's trace, the secret nowhere in the export.
         val rpc = logs.singleOrNull { it.body == "RPC handler returned an unexpected error" }
         assertTrue("the RPC handler's warning: ${logs.map { it.body }}", rpc != null && rpc.severity == SEVERITY_WARN)
@@ -497,7 +537,10 @@ class TelemetryMockE2ETest : MockE2ETest() {
             100,
             synchronized(appLog) { appLog.count { it.first == LoggingLevel.WARN && "Unsupported audio format" in it.second } }
         )
-        expectBridges(otlp, marker, secret, process.traceId)
+    }
+
+    private fun expectPublishFailures(otlp: OtlpFile, spans: List<OtlpFile.Span>, traceId: String) {
+        val publishes = spans.filter { it.name == "lk.publish" }
         // The publishes that failed: ERROR in both, each the SDK's, on this Room's trace and under
         // one of the failed publish spans, from this Android process.
         val failedPublishes = publishes.filter { it.attributes["lk.outcome"] != "ok" }.map { it.spanId }.toSet()
@@ -510,16 +553,6 @@ class TelemetryMockE2ETest : MockE2ETest() {
             assertEquals("$body: this process", ANDROID, record.resource["service.name"])
         }
         assertEquals("each failed publish has its own record", 2, otlp.logs.filter { it.spanId in failedPublishes && it.severity == SEVERITY_ERROR }.map { it.spanId }.toSet().size)
-        assertFalse("app text never reaches the collector", capture.readText().contains(secret))
-        for (address in listOf("198.51.100.7", "192.0.2.16")) {
-            assertFalse("no network address reaches the collector: $address", capture.readText().contains(address))
-        }
-
-        val stats = checkNotNull(telemetryStats())
-        assertEquals("the whole call shipped", 0uL, stats.dropped)
-
-        expectOptOut(marker, secret)
-        assertFalse("the custom track name never reaches the collector", capture.readText().contains(trackName))
     }
 
     /**
@@ -915,6 +948,7 @@ class TelemetryMockE2ETest : MockE2ETest() {
         filter { it.name == name }.also { assertEquals("one $name: ${map { span -> span.name }}", 1, it.size) }.first()
 
     companion object {
+        private const val FRAME_METADATA_TRACK_NAME = "LK_TEST_FRAME_METADATA_TRACK_CANARY"
         private const val ANDROID = "livekit-client-android"
         private const val REMOTE_TRACK_ID = "remote_audio"
         private const val SEVERITY_WARN = 13

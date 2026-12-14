@@ -69,6 +69,7 @@ class RemoteTrackPublication(
 
     private var trackJob: Job? = null
 
+    @Volatile
     var isDesired: Boolean = autoSubscribe
         private set
     private var disabled: Boolean = false
@@ -144,7 +145,7 @@ class RemoteTrackPublication(
         participant.signalClient.sendUpdateSubscription(isDesired, participantTracks)
         guarded {
             val telemetry = participant.signalClient.rtcTelemetry
-            if (subscribed) telemetry?.subscribeIntent(this, participant) else telemetry?.unsubscribeIntent(this)
+            if (subscribed) telemetry?.subscribeIntent(this, participant) else telemetry?.unsubscribeIntent(this, participant)
         }
     }
 

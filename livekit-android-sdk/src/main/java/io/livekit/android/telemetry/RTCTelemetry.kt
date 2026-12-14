@@ -147,7 +147,10 @@ internal class RTCTelemetry(private val room: Room, private val scope: Telemetry
 
     /** A manual subscribe: its intent opens `lk.subscribe`, and the poller takes up the core's faster pace at once. */
     fun subscribeIntent(publication: RemoteTrackPublication, participant: RemoteParticipant) {
-        synchronized(transitions) { subscription(publication, participant)?.let(scope::subscribeStarted) }
+        synchronized(transitions) {
+            if (!publication.isDesired || participant.trackPublications[publication.sid] !== publication) return
+            subscription(publication, participant)?.let(scope::subscribeStarted)
+        }
         wake.trySend(Unit)
     }
 
@@ -156,7 +159,8 @@ internal class RTCTelemetry(private val room: Room, private val scope: Telemetry
      * when the detach arrives (a reused single peer connection transceiver may never detach). The
      * attached track is retired, so its later [RoomEvent.TrackUnsubscribed] ends nothing.
      */
-    fun unsubscribeIntent(publication: RemoteTrackPublication) = synchronized(transitions) {
+    fun unsubscribeIntent(publication: RemoteTrackPublication, participant: RemoteParticipant) = synchronized(transitions) {
+        if (publication.isDesired || participant.trackPublications[publication.sid] !== publication) return@synchronized
         publication.track?.let(retired::add)
         scope.trackEnded(publication.sid)
     }
@@ -174,8 +178,13 @@ internal class RTCTelemetry(private val room: Room, private val scope: Telemetry
     /** The join announces tracks without a TrackPublished event: their intent starts at connect. */
     private fun reconcileJoinedTracks() {
         for (participant in room.remoteParticipants.values) {
-            val pending = participant.trackPublications.values.filter { (it as? RemoteTrackPublication)?.isDesired == true && it.track == null }
-            pending.forEach { publication -> subscription(publication, participant)?.let(scope::subscribeStarted) }
+            for (publication in participant.trackPublications.values.filterIsInstance<RemoteTrackPublication>()) {
+                synchronized(transitions) {
+                    if (publication.isDesired && publication.track == null && participant.trackPublications[publication.sid] === publication) {
+                        subscription(publication, participant)?.let(scope::subscribeStarted)
+                    }
+                }
+            }
         }
         wake.trySend(Unit)
     }
@@ -277,7 +286,8 @@ private fun flatten(values: Map<*, *>, prefix: String, into: MutableMap<String, 
         val name = if (prefix.isEmpty()) key.toString() else "$prefix.$key"
         when (value) {
             is Boolean -> into[name] = AttributeValue.Bool(value)
-            is Int, is Long, is Short, is Byte, is BigInteger -> into[name] = AttributeValue.Int((value as Number).toLong())
+            is BigInteger -> if (value.bitLength() < Long.SIZE_BITS) into[name] = AttributeValue.Int(value.toLong())
+            is Int, is Long, is Short, is Byte -> into[name] = AttributeValue.Int((value as Number).toLong())
             is Number -> into[name] = AttributeValue.Double(value.toDouble())
             is String -> into[name] = AttributeValue.Str(value)
             is Map<*, *> -> flatten(value, name, into)

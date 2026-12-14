@@ -281,8 +281,7 @@ internal fun AudioSwitchHandler.observeForTelemetry(): () -> Unit {
 
 /**
  * Registers or unregisters [observers] until that matches whether any Room uses them. The
- * handler is only called outside the registry lock: it dispatches under its own listener locks,
- * and a callback may create or release a Room. One thread acts at a time; a thread that finds
+ * handler is only called outside the registry lock. A callback may create or release a Room. One thread acts at a time; a thread that finds
  * another acting leaves it to re-check when done.
  */
 private fun AudioSwitchHandler.reconcile(observers: AudioObservers) {

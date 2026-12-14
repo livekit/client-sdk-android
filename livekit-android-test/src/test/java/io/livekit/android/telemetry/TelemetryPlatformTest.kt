@@ -20,6 +20,7 @@ import android.media.AudioManager
 import com.twilio.audioswitch.AudioDeviceChangeListener
 import io.livekit.android.audio.AudioSwitchHandler
 import io.livekit.android.audio.NoAudioRecordPrewarmer
+import io.livekit.android.events.DisconnectReason
 import io.livekit.android.events.RoomEvent
 import io.livekit.android.room.DefaultsManager
 import io.livekit.android.room.Room
@@ -102,12 +103,17 @@ import org.mockito.kotlin.verifyNoInteractions
 import org.mockito.kotlin.whenever
 import org.mockito.stubbing.Answer
 import org.robolectric.RobolectricTestRunner
+import uniffi.livekit_telemetry.AttributeValue
 import uniffi.livekit_telemetry.DeviceEvent
 import uniffi.livekit_telemetry.ExportException
 import uniffi.livekit_telemetry.ExportRequest
 import uniffi.livekit_telemetry.InternalException
 import uniffi.livekit_telemetry.SpanName
+import uniffi.livekit_telemetry.SpanTrack
+import java.math.BigInteger
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import kotlin.time.Duration
@@ -143,6 +149,37 @@ class TelemetryPlatformTest : MockE2ETest() {
         }
         poller.cancel()
         assertTrue("one poll per second whatever wakes it: $polls", polls >= 4)
+    }
+
+    @Test
+    fun aRoomWaitingToInstallRechecksOptOut() {
+        val installed = Telemetry.installed
+        val disabled = Telemetry.disabled
+        val factory = DaggerTestLiveKitComponent.factory().create(context, TestCoroutinesModule(coroutineRule.dispatcher)).roomFactory()
+        val creating = FutureTask { factory.create(context) }
+        val worker = Thread(creating)
+        try {
+            synchronized(Telemetry) {
+                Telemetry.installed = null
+                Telemetry.disabled = false
+                worker.start()
+                awaitCondition(5000, "Room waiting to install") {
+                    worker.state == Thread.State.BLOCKED && worker.stackTrace.any { it.className == Telemetry::class.java.name && it.methodName == "scope" }
+                }
+                Telemetry.disabled = true // disableTelemetry's lock-protected flag, before background cleanup
+            }
+            val created = creating.get(5, TimeUnit.SECONDS)
+            try {
+                assertEquals(null, created.telemetryScope)
+                assertEquals("no configure ran on the Room thread", null, Telemetry.installed)
+            } finally {
+                created.release()
+            }
+        } finally {
+            worker.join(5000)
+            Telemetry.disabled = disabled
+            Telemetry.installed = installed
+        }
     }
 
     @Test
@@ -316,8 +353,7 @@ class TelemetryPlatformTest : MockE2ETest() {
 
     @Test
     fun aRoomCreatedFromAnAudioCallbackNeverDeadlocksTheLastRelease() {
-        // The handler dispatches holding its listener lock; a callback there may create a Room
-        // while another thread releases the last Room, whose unregister needs that lock.
+        // Model contention while registering and unregistering a shared handler.
         val listenerLock = Object()
         val unregistering = CountDownLatch(1)
         val handler = mock<AudioSwitchHandler>()
@@ -510,6 +546,109 @@ class TelemetryPlatformTest : MockE2ETest() {
                 .build(),
         )
         verify(scope).disconnected(FfiDisconnectReason.AGENT_ERROR) // the SDK's own enum has no agent_error
+    }
+
+    @Test
+    fun anUnknownServerLeaveStillDisconnectsTheRoom() = runTest {
+        val scope = mock<TelemetryScope>()
+        room.telemetryScope = scope
+        connect()
+        val events = EventCollector(room.events, coroutineRule.scope)
+        simulateMessageFromServer(
+            LivekitRtc.SignalResponse.newBuilder()
+                .setLeave(LivekitRtc.LeaveRequest.newBuilder().setReasonValue(12345))
+                .build(),
+        )
+
+        assertEquals(Room.State.DISCONNECTED, room.state)
+        assertEquals(DisconnectReason.UNKNOWN_REASON, events.stopCollecting().filterIsInstance<RoomEvent.Disconnected>().single().reason)
+        verify(scope).disconnected(FfiDisconnectReason.UNKNOWN)
+    }
+
+    @Test
+    fun statsOmitIntegersOutsideTheCoresSignedRange() {
+        val max = BigInteger.valueOf(Long.MAX_VALUE)
+        val members = mapOf("max" to max, "overflow" to max + BigInteger.ONE, "unsignedMax" to BigInteger("18446744073709551615"))
+        val report = RTCStatsReport(0, mapOf("IN" to RTCStats(0, "inbound-rtp", "IN", members)))
+        assertEquals(mapOf("max" to AttributeValue.Int(Long.MAX_VALUE)), report.telemetryStats.single().members)
+    }
+
+    @Test
+    fun lateManualReportsRespectTheCurrentSubscription() = runTest {
+        connect()
+        simulateMessageFromServer(TestData.PARTICIPANT_JOIN)
+        val participant = room.remoteParticipants.values.single()
+        val publication = participant.trackPublications.values.first() as RemoteTrackPublication
+        val scope = mock<TelemetryScope>()
+        val rtc = RTCTelemetry(room, scope)
+        component.rtcEngine().client.rtcTelemetry = rtc
+
+        // Hold the report monitor so the older public call has set its preference and signaled.
+        // The newer public call can then report first by reentering the monitor on this thread.
+        val transitions = RTCTelemetry::class.java.getDeclaredField("transitions").apply { isAccessible = true }.get(rtc)
+        fun reportInReverse(older: Boolean) {
+            val caller = thread(start = false) { publication.setSubscribed(older) }
+            try {
+                synchronized(transitions) {
+                    caller.start()
+                    awaitCondition(message = "older preference waiting to report") {
+                        caller.state == Thread.State.BLOCKED && caller.stackTrace.any { it.className == RTCTelemetry::class.java.name }
+                    }
+                    publication.setSubscribed(!older)
+                }
+            } finally {
+                caller.join(5000)
+            }
+            assertFalse("older public call returned", caller.isAlive)
+        }
+
+        reportInReverse(older = false)
+        verify(scope, never()).trackEnded(any())
+        reportInReverse(older = true)
+        verify(scope).subscribeStarted(any())
+        verify(scope).trackEnded(publication.sid)
+    }
+
+    @Test
+    fun aJoinAndManualUnsubscribeReportInOrder() = runTest {
+        connect()
+        simulateMessageFromServer(TestData.PARTICIPANT_JOIN)
+        val participant = room.remoteParticipants.values.single()
+        val publication = participant.trackPublications.values.first() as RemoteTrackPublication
+        val scope = mock<TelemetryScope>()
+        val rtc = RTCTelemetry(room, scope)
+        component.rtcEngine().client.rtcTelemetry = rtc
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val reports = CopyOnWriteArrayList<String>()
+        doAnswer {
+            if (it.getArgument<SpanTrack>(0).sid == publication.sid) {
+                entered.countDown()
+                check(resume.await(5, TimeUnit.SECONDS))
+                reports.add("start")
+            }
+            Unit
+        }.whenever(scope).subscribeStarted(any())
+        doAnswer {
+            reports.add("end")
+            Unit
+        }.whenever(scope).trackEnded(publication.sid)
+
+        val join = thread { rtc.onEvent(RoomEvent.Connected(room)) }
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            val unsubscribe = thread { publication.setSubscribed(false) }
+            try {
+                awaitCondition(5000, "unsubscribe reaches the transition") { unsubscribe.state == Thread.State.BLOCKED || !unsubscribe.isAlive }
+            } finally {
+                resume.countDown()
+                unsubscribe.join(5000)
+            }
+        } finally {
+            resume.countDown()
+            join.join(5000)
+        }
+        assertEquals(listOf("start", "end"), reports)
     }
 
     @Test
