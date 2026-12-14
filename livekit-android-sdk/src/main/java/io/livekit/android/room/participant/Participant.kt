@@ -470,6 +470,24 @@ open class Participant(
         capabilities = info.capabilitiesList.mapNotNull { ClientCapability.fromProto(it) }
     }
 
+    /**
+     * Whether [info] belongs to an earlier session of this identity than the one this participant
+     * holds. Sessions are ordered the way the server orders them: by join time, then by sid.
+     */
+    internal fun isOlderSession(info: LivekitModels.ParticipantInfo): Boolean {
+        val current = participantInfo ?: return false
+        if (current.sid.isEmpty() || info.sid.isEmpty() || current.sid == info.sid) {
+            return false
+        }
+        if (info.joinedAt != current.joinedAt) {
+            return info.joinedAt < current.joinedAt
+        }
+        if (info.joinedAtMs != 0L && current.joinedAtMs != 0L && info.joinedAtMs != current.joinedAtMs) {
+            return info.joinedAtMs < current.joinedAtMs
+        }
+        return info.sid < current.sid
+    }
+
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (javaClass != other?.javaClass) return false
