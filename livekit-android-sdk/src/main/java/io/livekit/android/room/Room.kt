@@ -460,6 +460,11 @@ constructor(
      * - perform DNS resolution and pre-warm the DNS cache
      * - establish TLS connection and cache TLS keys
      *
+     * The next [connect] to the same server can reuse that connection for its signal
+     * WebSocket, and then skips the TCP and TLS handshakes. Reuse is best effort: it needs the
+     * warmed connection to still be in the shared connection pool. OkHttp's default idle timeout
+     * is five minutes, and a server close, pool eviction or custom pool settings can shorten it.
+     *
      * With LiveKit Cloud, it will also determine the best edge data center for
      * the current client to connect to if a token is provided.
      */
@@ -481,11 +486,11 @@ constructor(
                 // to avoid overriding regionUrl after a new connection attempt had started
                 if (regionUrl != null && state == State.DISCONNECTED) {
                     this.regionUrl = regionUrl
-                    connectionWarmer.fetch(regionUrl)
+                    connectionWarmer.fetch(regionUrl).close()
                     LKLog.d { "prepared connection to $regionUrl" }
                 }
             } else {
-                connectionWarmer.fetch(url)
+                connectionWarmer.fetch(url).close()
             }
         } catch (e: Exception) {
             e.rethrowIfCancellationSignal()
