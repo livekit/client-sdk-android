@@ -1060,18 +1060,15 @@ internal constructor(
 
     @Throws(exceptionClasses = [RoomException.ConnectException::class])
     private suspend fun ensurePublisherConnected(kind: LivekitModels.DataPacket.Kind) {
-        if (!isSubscriberPrimary) {
-            return
-        }
-
         if (transport?.publisher == null) {
             throw RoomException.ConnectException("Publisher isn't setup yet! Is the room connected?")
         }
 
-        if (transport?.publisher?.isConnected() != true &&
+        // Only a subscriber-primary publisher is left unnegotiated by the join.
+        if (isSubscriberPrimary &&
+            transport?.publisher?.isConnected() != true &&
             transport?.publisher?.iceConnectionState() != PeerConnection.IceConnectionState.CHECKING
         ) {
-            // start negotiation
             this.negotiatePublisher()
         }
 
