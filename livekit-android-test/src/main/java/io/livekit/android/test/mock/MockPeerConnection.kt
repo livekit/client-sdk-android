@@ -70,6 +70,31 @@ class MockPeerConnection(
      */
     var localDescriptionError: String? = null
 
+    /**
+     * Whether [setLocalDescription] applies the description but holds its success callback
+     * until [completeLocalDescriptions], as libwebrtc reports the result some time after the
+     * signaling state has changed.
+     */
+    @Volatile
+    var holdsLocalDescriptionCallbacks = false
+    private val heldLocalDescriptionCallbacks = mutableListOf<() -> Unit>()
+
+    /**
+     * The number of [setLocalDescription] calls waiting on [completeLocalDescriptions].
+     */
+    val heldLocalDescriptionCount: Int
+        get() = synchronized(heldLocalDescriptionCallbacks) { heldLocalDescriptionCallbacks.size }
+
+    /**
+     * Reports success for every [setLocalDescription] call held so far.
+     */
+    fun completeLocalDescriptions() {
+        val callbacks = synchronized(heldLocalDescriptionCallbacks) {
+            heldLocalDescriptionCallbacks.toList().also { heldLocalDescriptionCallbacks.clear() }
+        }
+        callbacks.forEach { it() }
+    }
+
     override fun getLocalDescription(): SessionDescription? = localDesc
     override fun setLocalDescription(observer: SdpObserver, sdp: SessionDescription) {
         localDescriptionError?.let {
@@ -88,7 +113,13 @@ class MockPeerConnection(
         }
 
         localDesc = sdp
-        observer.onSetSuccess()
+        if (holdsLocalDescriptionCallbacks) {
+            synchronized(heldLocalDescriptionCallbacks) {
+                heldLocalDescriptionCallbacks.add { observer.onSetSuccess() }
+            }
+        } else {
+            observer.onSetSuccess()
+        }
 
         if (signalingState() == SignalingState.STABLE) {
             moveToIceConnectionState(IceConnectionState.CONNECTED)
