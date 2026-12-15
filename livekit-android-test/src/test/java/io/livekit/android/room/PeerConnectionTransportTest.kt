@@ -230,6 +230,50 @@ class PeerConnectionTransportTest {
 
     // endregion
 
+    // region negotiate
+
+    @Test
+    fun negotiateWhileAnOfferIsBeingSetStillSendsThatOffer() = runBlocking {
+        pc.holdsLocalDescriptionCallbacks = true
+        transport.negotiate(null)
+        withTimeout(OFFER_TIMEOUT_MS) {
+            while (pc.heldLocalDescriptionCount == 0) {
+                delay(10)
+            }
+        }
+        assertEquals(SignalingState.HAVE_LOCAL_OFFER, pc.signalingState())
+
+        transport.negotiate(null)
+        pc.holdsLocalDescriptionCallbacks = false
+        pc.completeLocalDescriptions()
+
+        awaitOffers(1)
+        val firstOfferId = listener.offers.single().second
+
+        assertTrue(transport.setRemoteDescription(answer(), firstOfferId) is Either.Left)
+        awaitOffers(2)
+        assertTrue(listener.offers[1].second > firstOfferId)
+    }
+
+    @Test
+    fun offerBeingSetWhenTheTransportClosesIsNotSent() = runBlocking {
+        pc.holdsLocalDescriptionCallbacks = true
+        transport.negotiate(null)
+        withTimeout(OFFER_TIMEOUT_MS) {
+            while (pc.heldLocalDescriptionCount == 0) {
+                delay(10)
+            }
+        }
+
+        transport.close()
+        pc.completeLocalDescriptions()
+        delay(OFFER_SETTLE_MS)
+
+        assertTrue("offered from a closed transport", listener.offers.isEmpty())
+    }
+
+    // endregion
+
     private object NoopSdpObserver : SdpObserver {
         override fun onCreateSuccess(sdp: SessionDescription?) {}
         override fun onSetSuccess() {}
