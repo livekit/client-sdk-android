@@ -76,10 +76,10 @@ class FrameCryptorKeyIndexTest : BaseTest() {
         }.thenReturn(rtcKeyProvider)
         // First published track gets senderCryptor, the next secondSenderCryptor.
         `when`<FrameCryptor> {
-            FrameCryptorFactory.createFrameCryptorForRtpSender(any(), any(), any(), any(), any())
+            FrameCryptorFactory.createUninstalledFrameCryptor(any(), any<RtpSender>(), any(), any(), any())
         }.thenReturn(senderCryptor, secondSenderCryptor)
         `when`<FrameCryptor> {
-            FrameCryptorFactory.createFrameCryptorForRtpReceiver(any(), any(), any(), any(), any())
+            FrameCryptorFactory.createUninstalledFrameCryptor(any(), any<RtpReceiver>(), any(), any(), any())
         }.thenReturn(receiverCryptor)
     }
 
