@@ -727,6 +727,29 @@ internal constructor(
                 throw IllegalStateException("publisher is not configured yet!")
             }
 
+            val finalOptions = options
+            // Handle trackBitrates - apply start bitrate for all video codecs to prevent initial blurriness.
+            // - SVC codecs: use first encoding's bitrate (single stream with built-in layers)
+            // - Simulcast: sum all encoding bitrates (independent streams, BWE needs total)
+            // Registered before the transceiver exists, so every offer that contains its m-section sees it.
+            if (encodings.isNotEmpty() && finalOptions is VideoTrackPublishOptions) {
+                val targetBitrateBps: Long = if (isSVCCodec(finalOptions.videoCodec)) {
+                    (encodings.firstOrNull()?.maxBitrateBps ?: 0).toLong()
+                } else {
+                    encodings.sumOf { (it.maxBitrateBps ?: 0).toLong() }
+                }
+                if (targetBitrateBps > 0) {
+                    engine.registerTrackBitrateInfo(
+                        cid = cid,
+                        TrackBitrateInfo(
+                            codec = finalOptions.videoCodec,
+                            targetBitrateKbps = targetBitrateBps / 1000,
+                            isScreenShare = trackSource == Track.Source.SCREEN_SHARE,
+                        ),
+                    )
+                }
+            }
+
             val transInit = RtpTransceiverInit(
                 RtpTransceiver.RtpTransceiverDirection.SEND_ONLY,
                 listOf(this.sid.value),
@@ -764,28 +787,6 @@ internal constructor(
             }
 
             track.statsGetter = engine.createStatsGetter(transceiver.sender)
-
-            val finalOptions = options
-            // Handle trackBitrates - apply start bitrate for all video codecs to prevent initial blurriness.
-            // - SVC codecs: use first encoding's bitrate (single stream with built-in layers)
-            // - Simulcast: sum all encoding bitrates (independent streams, BWE needs total)
-            if (encodings.isNotEmpty() && finalOptions is VideoTrackPublishOptions) {
-                val targetBitrateBps: Long = if (isSVCCodec(finalOptions.videoCodec)) {
-                    (encodings.firstOrNull()?.maxBitrateBps ?: 0).toLong()
-                } else {
-                    encodings.sumOf { (it.maxBitrateBps ?: 0).toLong() }
-                }
-                if (targetBitrateBps > 0) {
-                    engine.registerTrackBitrateInfo(
-                        cid = cid,
-                        TrackBitrateInfo(
-                            codec = finalOptions.videoCodec,
-                            targetBitrateKbps = targetBitrateBps / 1000,
-                            isScreenShare = trackSource == Track.Source.SCREEN_SHARE,
-                        ),
-                    )
-                }
-            }
 
             if (finalOptions is VideoTrackPublishOptions) {
                 // Set preferred video codec order

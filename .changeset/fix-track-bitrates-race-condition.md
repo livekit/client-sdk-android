@@ -2,4 +2,4 @@
 "client-sdk-android": patch
 ---
 
-Fixed race condition in `PeerConnectionTransport.trackBitrates` by ensuring writes happen on the RTC thread.
+Fix a rare crash, and video occasionally starting at low quality, when publishing a video track.
