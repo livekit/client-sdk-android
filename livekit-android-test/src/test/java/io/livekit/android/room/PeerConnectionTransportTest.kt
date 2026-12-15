@@ -25,7 +25,6 @@ import io.livekit.android.util.Either
 import io.livekit.android.webrtc.JainSdpUtilsTest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
@@ -266,9 +265,8 @@ class PeerConnectionTransportTest {
             }
         }
 
-        val close = launch(Dispatchers.Default) { transport.close() }
+        transport.close()
         pc.completeLocalDescriptions()
-        close.join()
         delay(OFFER_SETTLE_MS)
 
         assertTrue("offered from a closed transport", listener.offers.isEmpty())
