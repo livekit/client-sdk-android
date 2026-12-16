@@ -43,28 +43,42 @@ class LocalTrackPublication(
      * [FecProtection.Disabled] for audio tracks.
      */
     val fecProtection: FecProtection
-        get() = (options as? VideoTrackPublishOptions)?.fecProtection ?: FecProtection.Disabled
+        get() {
+            val participant = this.participant.get() as? LocalParticipant
+            val publication = participant?.activePublicationFor(this) ?: this
+            return (publication.options as? VideoTrackPublishOptions)?.fecProtection ?: FecProtection.Disabled
+        }
 
     /**
      * Changes the FlexFEC protection this published video track sends, without renegotiation.
      *
      * The protection is kept in [options], so a full reconnect republishes the track with it.
-     * Repairs are only sent for tracks without simulcast, which are the only ones to negotiate
-     * `flexfec-03`. Ignored for audio tracks and when [io.livekit.android.room.Room.flexFec] is
-     * disabled.
+     * After a full reconnect has republished the track, calls on this publication apply to the
+     * publication that replaced it. Repairs are only sent for tracks without simulcast, which are
+     * the only ones to negotiate `flexfec-03`. Ignored for audio tracks, for tracks that are no
+     * longer published, and when [io.livekit.android.room.Room.flexFec] is disabled.
      *
      * ```
      * publication.setFecProtection(FecProtection.Fixed(FecProtectionLevel.HIGH))
      * ```
      */
     fun setFecProtection(protection: FecProtection) {
+        val participant = this.participant.get() as? LocalParticipant
+        val publication = if (participant != null) participant.activePublicationFor(this) else this
+        if (publication == null) {
+            LKLog.w { "Ignoring FEC protection $protection for track $sid: it is no longer published" }
+            return
+        }
+        publication.applyFecProtection(protection, participant)
+    }
+
+    private fun applyFecProtection(protection: FecProtection, participant: LocalParticipant?) {
         val videoOptions = options as? VideoTrackPublishOptions
         val videoTrack = track as? LocalVideoTrack
         if (videoOptions == null || videoTrack == null) {
             LKLog.w { "Cannot set FEC protection for a track that is not video" }
             return
         }
-        val participant = this.participant.get() as? LocalParticipant
         if (participant != null && !participant.flexFec) {
             LKLog.w { "Ignoring FEC protection $protection for track $sid: FlexFEC is disabled for the room" }
             return

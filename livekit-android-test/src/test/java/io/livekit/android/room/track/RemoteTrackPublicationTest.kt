@@ -35,6 +35,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.ParameterizedRobolectricTestRunner
+import java.io.IOException
 
 @ExperimentalCoroutinesApi
 @RunWith(ParameterizedRobolectricTestRunner::class)
@@ -217,6 +218,41 @@ class RemoteTrackPublicationTest(singlePeerConnection: Boolean) : MockE2ETest(si
         assertEquals(FecProtection.Fixed(FecProtectionLevel.HIGH), restoredPub.fecProtection)
         assertEquals(LivekitRtc.FECProtectionMode.FEC_MODE_FIXED, lastTrackSetting().fec.mode)
         assertEquals(LivekitRtc.FECProtectionLevel.FEC_LEVEL_HIGH, lastTrackSetting().fec.level)
+    }
+
+    @Test
+    fun fullReconnectRetryRestoresFecProtection() = runTest {
+        room.adaptiveStream = false
+        room.setReconnectionType(ReconnectType.FORCE_FULL_RECONNECT)
+        val remoteVideoPub = subscribeRemoteVideo()
+        remoteVideoPub.setFecProtection(FecProtection.Disabled)
+        advanceUntilIdle()
+
+        disconnectPeerConnection()
+        // Wait so that the reconnect job properly starts first.
+        testScheduler.advanceTimeBy(1000)
+        // The first full reconnect loses its signal connection before the join response.
+        val failedRequest = wsFactory.request
+        wsFactory.listener.onFailure(wsFactory.ws, IOException("connection lost"), null)
+        // Let the retry start.
+        testScheduler.advanceTimeBy(1000)
+        assertTrue("expected a retried connect request", wsFactory.request !== failedRequest)
+
+        reconnectWebsocket()
+        connectPeerConnection()
+        advanceUntilIdle()
+        wsFactory.ws.clearRequests()
+
+        wsFactory.listener.onMessage(wsFactory.ws, TestData.PARTICIPANT_JOIN.toOkioByteString())
+        subscribeRemoteVideoTrack()
+        advanceUntilIdle()
+
+        val restoredPub = room.remoteParticipants.values.first()
+            .videoTrackPublications.first()
+            .first as RemoteTrackPublication
+        assertTrue(restoredPub !== remoteVideoPub)
+        assertEquals(FecProtection.Disabled, restoredPub.fecProtection)
+        assertEquals(LivekitRtc.FECProtectionMode.FEC_MODE_DISABLED, lastTrackSetting().fec.mode)
     }
 
     @Test

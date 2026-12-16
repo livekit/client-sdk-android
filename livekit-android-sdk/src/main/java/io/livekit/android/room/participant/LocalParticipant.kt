@@ -1627,6 +1627,22 @@ internal constructor(
         return if (flexFec) options.fecProtection else FecProtection.Disabled
     }
 
+    /**
+     * The publication that currently publishes the track of [publication]: [publication] itself
+     * while it is published or waiting to be republished, else the publication a full reconnect
+     * replaced it with. Null when the track is no longer published.
+     */
+    internal fun activePublicationFor(publication: LocalTrackPublication): LocalTrackPublication? {
+        if (trackPublications[publication.sid] === publication) {
+            return publication
+        }
+        if (republishes?.any { it === publication } == true) {
+            return publication
+        }
+        val track = publication.track ?: return null
+        return localTrackPublications.firstOrNull { it.track === track }
+    }
+
     internal suspend fun republishTracks() {
         val publish = republishes?.toList() ?: emptyList()
         republishes = null

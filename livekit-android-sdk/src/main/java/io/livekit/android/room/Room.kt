@@ -387,7 +387,8 @@ constructor(
     /**
      * FEC protection requested for remote video tracks before a full reconnect, keyed by track
      * SID. The server forgets subscription settings with the old session, so each entry is
-     * restored when the same track is published again.
+     * restored when the same track is published again. Kept across retried full reconnects, and
+     * cleared on connect and disconnect.
      */
     private val fecProtectionsToRestore = ConcurrentHashMap<String, FecProtection>()
 
@@ -1186,6 +1187,7 @@ constructor(
         name = null
         isRecording = false
         sidToIdentity.clear()
+        fecProtectionsToRestore.clear()
         incomingDataStreamManager.clearOpenStreams()
         frameMetadataManager.cleanup()
     }
@@ -1613,9 +1615,9 @@ constructor(
      */
     override fun onFullReconnecting() {
         localParticipant.prepareForFullReconnect()
-        // Remember the requested FEC protection, so it can be restored on the new session.
-        // Entries for tracks that do not come back are replaced on the next full reconnect.
-        fecProtectionsToRestore.clear()
+        // Remember the requested FEC protection, so it can be restored on the new session. Not
+        // cleared here: a failed attempt has already torn down the publications, so the entries
+        // saved by an earlier attempt are the only copy until the track comes back.
         for (participant in remoteParticipants.values) {
             for (publication in participant.trackPublications.values) {
                 val remotePublication = publication as? RemoteTrackPublication ?: continue
