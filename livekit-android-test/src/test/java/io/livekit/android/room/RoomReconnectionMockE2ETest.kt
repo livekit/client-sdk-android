@@ -310,4 +310,33 @@ class RoomReconnectionMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(s
         println(sentRequests)
         assertTrue(sentAddTrack)
     }
+
+    @Test
+    fun fullReconnectStopsFeatureUpdatesFromOldPublication() = runTest {
+        room.setReconnectionType(ReconnectType.FORCE_FULL_RECONNECT)
+        connect()
+
+        val audioTrack = createMockLocalAudioTrack()
+        room.localParticipant.publishAudioTrack(track = audioTrack)
+
+        disconnectPeerConnection()
+        // Wait so that the reconnect job properly starts first.
+        testScheduler.advanceTimeBy(1000)
+        reconnectWebsocket()
+        connectPeerConnection()
+        testScheduler.advanceUntilIdle()
+
+        val baseline = countAudioTrackFeatureUpdates()
+        assertTrue(audioTrack.applyOptions(audioTrack.options.copy(echoCancellation = false)).isSuccess)
+        testScheduler.advanceUntilIdle()
+
+        assertEquals(1, countAudioTrackFeatureUpdates() - baseline)
+    }
+
+    private fun countAudioTrackFeatureUpdates() = wsFactory.ws.sentRequests.count { requestString ->
+        LivekitRtc.SignalRequest.newBuilder()
+            .mergeFrom(requestString.toPBByteString())
+            .build()
+            .hasUpdateAudioTrack()
+    }
 }
