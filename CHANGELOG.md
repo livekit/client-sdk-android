@@ -1,5 +1,26 @@
 # client-sdk-android
 
+## 2.33.0
+
+### Minor Changes
+
+- Fix E2EE key rotation for tracks that are already published. They now switch to the new key after `setSharedKey(key, index)` or `setKey(key, localIdentity, index)`, instead of staying on the old one. - [#1042](https://github.com/livekit/client-sdk-android/pull/1042) ([@tangowhisky-dev](https://github.com/tangowhisky-dev))
+  
+  - Add `BaseKeyProvider.setSharedKeyIndex` and `BaseKeyProvider.setKeyIndex` to switch to a key that is already installed.
+  - Add `KeyIndexObservable`, which a custom `KeyProvider` can implement so that published tracks follow its key changes.
+  
+  Behavior changes (apps that only use key index 0 with `BaseKeyProvider` are unaffected):
+  
+  - In shared key mode, sending now uses the last index passed to `setSharedKey`, where it previously always used index 0. If you preload several keys, install the active one last or select it with `setSharedKeyIndex`.
+  - Setting, ratcheting or exporting a key without a key index now uses the current index instead of 0. Custom `KeyProvider`s receive `null` instead of 0 in this case.
+
+### Patch Changes
+
+- Fix a rare crash, and video occasionally starting at low quality, when publishing a video track. - [#821](https://github.com/livekit/client-sdk-android/pull/821) ([@adrian-niculescu](https://github.com/adrian-niculescu))
+- Make `Room.connect` faster after `Room.prepareConnection`: the signal connection can reuse the connection that `prepareConnection` opened, and then skips the TCP and TLS handshakes. - [#1089](https://github.com/livekit/client-sdk-android/pull/1089) ([@pblazej](https://github.com/pblazej))
+- Fix `publishData` failing when called as soon as the room connects in single peer connection mode. The call now waits for the data channel to open. - [#1097](https://github.com/livekit/client-sdk-android/pull/1097) ([@changt](https://github.com/changt))
+- Fix a room that could stay silent after joining: now and then, publishing a track right after connecting left the local track unpublished, and in single peer connection mode remote tracks unreceived, until the connection was restarted. - [#1097](https://github.com/livekit/client-sdk-android/pull/1097) ([@changt](https://github.com/changt))
+
 ## 2.32.0
 
 ### Minor Changes
