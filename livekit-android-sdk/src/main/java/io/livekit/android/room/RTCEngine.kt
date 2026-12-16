@@ -117,6 +117,7 @@ import kotlin.time.Duration.Companion.seconds
  */
 @Singleton
 class RTCEngine
+@Suppress("LongParameterList") // Dagger injects each dependency separately.
 @Inject
 internal constructor(
     val client: SignalClient,
@@ -408,6 +409,14 @@ internal constructor(
         return@coroutineScope joinResponse
     }
 
+    /** Without FlexFEC for the room, video receivers do not negotiate flexfec-03. */
+    private fun videoReceiverConfiguration(flexFec: Boolean): ((RtpTransceiver) -> Unit)? =
+        if (flexFec) {
+            null
+        } else {
+            { transceiver -> transceiver.excludeFlexFecFromReceiver(receiverCapabilitiesGetter) }
+        }
+
     private suspend fun configure(joinResponse: JoinResponse, connectOptions: ConnectOptions, flexFec: Boolean) {
         launchBlockingOnRTCThread(rtcThreadToken) {
             configurationLock.withCheckLock(
@@ -473,12 +482,7 @@ internal constructor(
                     publisherObserver.connectionChangeListener = connectionStateListener
                 }
 
-                // Without FlexFEC for the room, video receivers do not negotiate flexfec-03.
-                val configureVideoReceiver: ((RtpTransceiver) -> Unit)? = if (flexFec) {
-                    null
-                } else {
-                    { transceiver -> transceiver.excludeFlexFecFromReceiver(receiverCapabilitiesGetter) }
-                }
+                val configureVideoReceiver = videoReceiverConfiguration(flexFec)
 
                 if (connectOptions.singlePeerConnection) {
                     transport = SinglePeerConnectionTransport(

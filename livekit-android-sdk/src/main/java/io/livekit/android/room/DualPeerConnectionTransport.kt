@@ -48,7 +48,9 @@ import livekit.org.webrtc.SessionDescription
  *   it is answered, e.g. to keep `flexfec-03` out of a room without FlexFEC.
  */
 @Suppress("TooManyFunctions")
-internal class DualPeerConnectionTransport(
+internal class DualPeerConnectionTransport
+@Suppress("LongParameterList") // Each argument is a separate join setting or transport.
+constructor(
     override val publisher: PeerConnectionTransport,
     override val subscriber: PeerConnectionTransport,
     private val publisherState: PeerConnectionStateObservable,
