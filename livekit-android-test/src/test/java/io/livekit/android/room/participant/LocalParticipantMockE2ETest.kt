@@ -30,6 +30,7 @@ import io.livekit.android.room.Room
 import io.livekit.android.room.RoomException
 import io.livekit.android.room.track.FecProtection
 import io.livekit.android.room.track.FecProtectionLevel
+import io.livekit.android.room.track.LocalTrackPublication
 import io.livekit.android.room.track.LocalVideoTrack
 import io.livekit.android.room.track.LocalVideoTrackOptions
 import io.livekit.android.room.track.ScreenSharePresets
@@ -980,13 +981,73 @@ class LocalParticipantMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(s
     }
 
     @Test
-    fun publishWithoutFecProtectionDisablesFec() = runTest {
+    fun publishDefaultsToAdaptiveFec() = runTest {
+        room.videoTrackPublishDefaults = room.videoTrackPublishDefaults.copy(simulcast = false)
         connect()
 
         room.localParticipant.publishVideoTrack(track = createLocalTrack())
 
         val fecProtection = requireNotNull(getPublisherPeerConnection().transceivers.first().sender.parameters.fecProtection)
+        assertEquals(RtpParameters.FecProtectionMode.ADAPTIVE, fecProtection.mode)
+        val publication = room.localParticipant.videoTrackPublications.first().first as LocalTrackPublication
+        assertEquals(FecProtection.Adaptive, publication.fecProtection)
+    }
+
+    @Test
+    fun publishWithFlexFecDisabledSendsNoFec() = runTest {
+        room.flexFec = false
+        room.videoTrackPublishDefaults = room.videoTrackPublishDefaults.copy(
+            simulcast = false,
+            fecProtection = FecProtection.Fixed(FecProtectionLevel.MEDIUM),
+        )
+        connect()
+
+        room.localParticipant.publishVideoTrack(track = createLocalTrack())
+
+        val transceiver = getPublisherPeerConnection().transceivers.first()
+        Mockito.verify(transceiver).setCodecPreferences(argThat { codecs -> !codecs.hasFlexFec() })
+        val fecProtection = requireNotNull(transceiver.sender.parameters.fecProtection)
         assertEquals(RtpParameters.FecProtectionMode.DISABLED, fecProtection.mode)
+    }
+
+    @Test
+    fun setFecProtectionOnPublishedTrack() = runTest {
+        room.videoTrackPublishDefaults = room.videoTrackPublishDefaults.copy(simulcast = false)
+        connect()
+        room.localParticipant.publishVideoTrack(track = createLocalTrack())
+        val publication = room.localParticipant.videoTrackPublications.first().first as LocalTrackPublication
+
+        publication.setFecProtection(FecProtection.Fixed(FecProtectionLevel.HIGH))
+
+        val fecProtection = requireNotNull(getPublisherPeerConnection().transceivers.first().sender.parameters.fecProtection)
+        assertEquals(RtpParameters.FecProtectionMode.FIXED, fecProtection.mode)
+        assertEquals(0.35, fecProtection.protectionFactor, 0.0)
+        // Kept in the options, which a full reconnect republishes with.
+        assertEquals(FecProtection.Fixed(FecProtectionLevel.HIGH), publication.fecProtection)
+        assertEquals(
+            FecProtection.Fixed(FecProtectionLevel.HIGH),
+            (publication.options as VideoTrackPublishOptions).fecProtection,
+        )
+
+        publication.setFecProtection(FecProtection.Disabled)
+
+        val disabled = requireNotNull(getPublisherPeerConnection().transceivers.first().sender.parameters.fecProtection)
+        assertEquals(RtpParameters.FecProtectionMode.DISABLED, disabled.mode)
+    }
+
+    @Test
+    fun setFecProtectionIgnoredWithFlexFecDisabled() = runTest {
+        room.flexFec = false
+        room.videoTrackPublishDefaults = room.videoTrackPublishDefaults.copy(simulcast = false)
+        connect()
+        room.localParticipant.publishVideoTrack(track = createLocalTrack())
+        val publication = room.localParticipant.videoTrackPublications.first().first as LocalTrackPublication
+
+        publication.setFecProtection(FecProtection.Fixed(FecProtectionLevel.HIGH))
+
+        val fecProtection = requireNotNull(getPublisherPeerConnection().transceivers.first().sender.parameters.fecProtection)
+        assertEquals(RtpParameters.FecProtectionMode.DISABLED, fecProtection.mode)
+        assertEquals(FecProtection.Adaptive, publication.fecProtection)
     }
 
     @Test

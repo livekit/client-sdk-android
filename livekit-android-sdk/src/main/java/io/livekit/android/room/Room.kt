@@ -78,6 +78,7 @@ import io.livekit.android.room.rpc.RPC_RESPONSE_DATA_STREAM_TOPIC
 import io.livekit.android.room.rpc.RpcClientManager
 import io.livekit.android.room.rpc.RpcManager
 import io.livekit.android.room.rpc.RpcServerManager
+import io.livekit.android.room.track.FecProtection
 import io.livekit.android.room.track.LocalAudioTrack
 import io.livekit.android.room.track.LocalAudioTrackOptions
 import io.livekit.android.room.track.LocalTrackPublication
@@ -127,6 +128,7 @@ import livekit.org.webrtc.SurfaceViewRenderer
 import livekit.org.webrtc.audio.AudioDeviceModule
 import java.net.URI
 import java.util.Date
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Named
 import kotlin.time.Duration
 
@@ -359,6 +361,37 @@ constructor(
     var dataStreamOptions: DataStreamOptions = DataStreamOptions()
 
     /**
+     * Negotiate FlexFEC forward error correction for video in this room. Defaults to true.
+     * Must be set prior to [connect]; changes take effect on the next [connect].
+     *
+     * When enabled, published video tracks without simulcast send repair packets as set by
+     * [io.livekit.android.room.participant.BaseVideoTrackPublishOptions.fecProtection], which
+     * defaults to [FecProtection.Adaptive], and every subscribed video track requests adaptive
+     * repairs from the server until changed with [RemoteTrackPublication.setFecProtection].
+     * Either can be changed per track at any time, see also [LocalTrackPublication.setFecProtection].
+     *
+     * When disabled, `flexfec-03` is not negotiated in either direction and per-track FEC
+     * protection is ignored.
+     *
+     * Sending FlexFEC also requires the process-wide [io.livekit.android.LiveKit.enableFlexFec],
+     * which is enabled by default.
+     */
+    var flexFec: Boolean = true
+
+    /**
+     * The room's FlexFEC switch for the current session, taken from [flexFec] on [connect].
+     */
+    @Volatile
+    private var sessionFlexFec: Boolean = true
+
+    /**
+     * FEC protection requested for remote video tracks before a full reconnect, keyed by track
+     * SID. The server forgets subscription settings with the old session, so each entry is
+     * restored when the same track is published again.
+     */
+    private val fecProtectionsToRestore = ConcurrentHashMap<String, FecProtection>()
+
+    /**
      * Default options to use when creating an audio track.
      */
     var audioTrackCaptureDefaults: LocalAudioTrackOptions by defaultsManager::audioTrackCaptureDefaults
@@ -452,6 +485,7 @@ constructor(
             screenShareTrackCaptureDefaults = screenShareTrackCaptureDefaults,
             screenShareTrackPublishDefaults = screenShareTrackPublishDefaults,
             dataStreamOptions = dataStreamOptions,
+            flexFec = flexFec,
         )
 
     /**
@@ -525,9 +559,12 @@ constructor(
             coroutineScope = CoroutineScope(defaultDispatcher + SupervisorJob())
 
             roomOptions = getCurrentRoomOptions()
+            sessionFlexFec = roomOptions.flexFec
+            fecProtectionsToRestore.clear()
 
             // Setup local participant.
             localParticipant.reinitialize(options)
+            localParticipant.flexFec = roomOptions.flexFec
             setupLocalParticipantEventHandling()
             setupIncomingDataTrackEventHandling()
 
@@ -704,6 +741,7 @@ constructor(
         dynacast = options.dynacast
         e2eeOptions = options.e2eeOptions
         dataStreamOptions = options.dataStreamOptions
+        flexFec = options.flexFec
     }
 
     /**
@@ -1575,6 +1613,16 @@ constructor(
      */
     override fun onFullReconnecting() {
         localParticipant.prepareForFullReconnect()
+        // Remember the requested FEC protection, so it can be restored on the new session.
+        // Entries for tracks that do not come back are replaced on the next full reconnect.
+        fecProtectionsToRestore.clear()
+        for (participant in remoteParticipants.values) {
+            for (publication in participant.trackPublications.values) {
+                val remotePublication = publication as? RemoteTrackPublication ?: continue
+                val protection = remotePublication.requestedFecProtection ?: continue
+                fecProtectionsToRestore[remotePublication.sid] = protection
+            }
+        }
         remoteParticipants.values.forEach { it.detachDataTracks() }
         remoteParticipants.keys.toMutableSet() // copy keys to avoid concurrent modifications.
             .forEach { identity -> handleParticipantDisconnect(identity) }
@@ -1640,6 +1688,19 @@ constructor(
     /** @suppress */
     override fun onTrackUnmuted(publication: TrackPublication, participant: Participant) {
         eventBus.postEvent(RoomEvent.TrackUnmuted(this, publication, participant), coroutineScope)
+    }
+
+    /**
+     * @suppress
+     */
+    override fun onTrackPublished(publication: RemoteTrackPublication, participant: RemoteParticipant) {
+        // Set before the subscription has a track, so it is sent once it does: the protection
+        // requested before a full reconnect, else adaptive.
+        val restored = fecProtectionsToRestore.remove(publication.sid)
+        publication.flexFecEnabled = sessionFlexFec
+        if (sessionFlexFec && publication.kind == Track.Kind.VIDEO) {
+            publication.setFecProtection(restored ?: FecProtection.Adaptive)
+        }
     }
 
     /**

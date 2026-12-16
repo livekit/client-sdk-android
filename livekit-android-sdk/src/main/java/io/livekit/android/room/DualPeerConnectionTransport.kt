@@ -30,8 +30,10 @@ import kotlinx.coroutines.launch
 import livekit.LivekitRtc
 import livekit.org.webrtc.IceCandidate
 import livekit.org.webrtc.MediaConstraints
+import livekit.org.webrtc.MediaStreamTrack
 import livekit.org.webrtc.PeerConnection.RTCConfiguration
 import livekit.org.webrtc.RtpReceiver
+import livekit.org.webrtc.RtpTransceiver
 import livekit.org.webrtc.SessionDescription
 
 /**
@@ -42,6 +44,8 @@ import livekit.org.webrtc.SessionDescription
  * @param subscriberState connection state of [subscriber], as reported by its observer.
  * @param subscriberPrimary the server's `subscriber_primary` flag from the join response.
  * @param fastPublish the server's `fast_publish` flag from the join response.
+ * @param configureVideoReceiver applied to each receiving video transceiver of an offer before
+ *   it is answered, e.g. to keep `flexfec-03` out of a room without FlexFEC.
  */
 @Suppress("TooManyFunctions")
 internal class DualPeerConnectionTransport(
@@ -51,6 +55,7 @@ internal class DualPeerConnectionTransport(
     private val subscriberState: PeerConnectionStateObservable,
     private val subscriberPrimary: Boolean,
     private val fastPublish: Boolean,
+    private val configureVideoReceiver: ((RtpTransceiver) -> Unit)? = null,
 ) : Transport {
     override val publisherConnectsOnDemand: Boolean
         get() = subscriberPrimary
@@ -84,6 +89,20 @@ internal class DualPeerConnectionTransport(
     override suspend fun answerServerOffer(offer: SessionDescription, offerId: Int): Either<SessionDescription, String?> {
         val remote = subscriber.setRemoteDescription(offer, offerId)
         if (remote.isRight()) { return remote }
+
+        // The subscriber is the answerer, so the receivers it answers with only exist once the
+        // offer is set, and must be configured before the answer is created.
+        configureVideoReceiver?.let { configure ->
+            subscriber.withPeerConnection {
+                for (transceiver in transceivers) {
+                    if (transceiver.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO &&
+                        transceiver.direction == RtpTransceiver.RtpTransceiverDirection.RECV_ONLY
+                    ) {
+                        configure(transceiver)
+                    }
+                }
+            }
+        }
 
         val answer = subscriber.withPeerConnection { createAnswer(MediaConstraints()) }.nullSafe()
         if (answer.isRight()) { return answer }

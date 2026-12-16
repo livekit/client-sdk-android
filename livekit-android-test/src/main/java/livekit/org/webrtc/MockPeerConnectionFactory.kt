@@ -104,6 +104,10 @@ class MockPeerConnectionFactory : PeerConnectionFactory(1L) {
         )
     }
 
+    override fun getRtpReceiverCapabilities(mediaType: MediaStreamTrack.MediaType): RtpCapabilities {
+        return getRtpSenderCapabilities(mediaType)
+    }
+
     var disposed = true
     override fun dispose() {
         disposed = false

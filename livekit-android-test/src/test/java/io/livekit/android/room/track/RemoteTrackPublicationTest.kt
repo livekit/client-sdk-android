@@ -16,6 +16,7 @@
 
 package io.livekit.android.room.track
 
+import io.livekit.android.room.ReconnectType
 import io.livekit.android.test.MockE2ETest
 import io.livekit.android.test.mock.MockMediaStream
 import io.livekit.android.test.mock.MockRtpReceiver
@@ -92,6 +93,14 @@ class RemoteTrackPublicationTest(singlePeerConnection: Boolean) : MockE2ETest(si
             TestData.PARTICIPANT_JOIN.toOkioByteString(),
         )
 
+        subscribeRemoteVideoTrack()
+
+        return room.remoteParticipants.values.first()
+            .videoTrackPublications.first()
+            .first as RemoteTrackPublication
+    }
+
+    private fun subscribeRemoteVideoTrack() {
         room.onAddTrack(
             MockRtpReceiver.create(),
             MockVideoStreamTrack(),
@@ -104,10 +113,6 @@ class RemoteTrackPublicationTest(singlePeerConnection: Boolean) : MockE2ETest(si
                 ),
             ),
         )
-
-        return room.remoteParticipants.values.first()
-            .videoTrackPublications.first()
-            .first as RemoteTrackPublication
     }
 
     private fun lastTrackSetting(): LivekitRtc.UpdateTrackSettings {
@@ -120,8 +125,19 @@ class RemoteTrackPublicationTest(singlePeerConnection: Boolean) : MockE2ETest(si
     }
 
     @Test
-    fun fecProtectionOmittedUntilRequested() = runTest {
+    fun subscribedVideoRequestsAdaptiveFecByDefault() = runTest {
         room.adaptiveStream = false
+        val remoteVideoPub = subscribeRemoteVideo()
+        advanceUntilIdle()
+
+        assertEquals(FecProtection.Adaptive, remoteVideoPub.fecProtection)
+        assertEquals(LivekitRtc.FECProtectionMode.FEC_MODE_ADAPTIVE, lastTrackSetting().fec.mode)
+    }
+
+    @Test
+    fun fecProtectionOmittedWhenRoomDisablesFlexFec() = runTest {
+        room.adaptiveStream = false
+        room.flexFec = false
         val remoteVideoPub = subscribeRemoteVideo()
         advanceUntilIdle()
         wsFactory.ws.clearRequests()
@@ -131,6 +147,76 @@ class RemoteTrackPublicationTest(singlePeerConnection: Boolean) : MockE2ETest(si
 
         assertFalse(lastTrackSetting().hasFec())
         assertEquals(FecProtection.Disabled, remoteVideoPub.fecProtection)
+
+        // per-track requests are ignored
+        remoteVideoPub.setFecProtection(FecProtection.Fixed(FecProtectionLevel.HIGH))
+        remoteVideoPub.setVideoFps(15)
+        advanceUntilIdle()
+
+        assertFalse(lastTrackSetting().hasFec())
+        assertEquals(FecProtection.Disabled, remoteVideoPub.fecProtection)
+    }
+
+    @Test
+    fun fecProtectionRequestedBeforeSubscriptionIsSentOnSubscribe() = runTest {
+        room.adaptiveStream = false
+        connect()
+        wsFactory.listener.onMessage(wsFactory.ws, TestData.PARTICIPANT_JOIN.toOkioByteString())
+        val remoteVideoPub = room.remoteParticipants.values.first()
+            .videoTrackPublications.first()
+            .first as RemoteTrackPublication
+        remoteVideoPub.setFecProtection(FecProtection.Minimum(FecProtectionLevel.LOW))
+        advanceUntilIdle()
+        wsFactory.ws.clearRequests()
+
+        subscribeRemoteVideoTrack()
+        advanceUntilIdle()
+
+        assertEquals(LivekitRtc.FECProtectionMode.FEC_MODE_MINIMUM, lastTrackSetting().fec.mode)
+        assertEquals(LivekitRtc.FECProtectionLevel.FEC_LEVEL_LOW, lastTrackSetting().fec.level)
+    }
+
+    @Test
+    fun latestFecProtectionIsSent() = runTest {
+        room.adaptiveStream = false
+        val remoteVideoPub = subscribeRemoteVideo()
+        advanceUntilIdle()
+        wsFactory.ws.clearRequests()
+
+        remoteVideoPub.setFecProtection(FecProtection.Fixed(FecProtectionLevel.HIGH))
+        remoteVideoPub.setFecProtection(FecProtection.Disabled)
+        advanceUntilIdle()
+
+        assertEquals(LivekitRtc.FECProtectionMode.FEC_MODE_DISABLED, lastTrackSetting().fec.mode)
+    }
+
+    @Test
+    fun fullReconnectRestoresFecProtection() = runTest {
+        room.adaptiveStream = false
+        room.setReconnectionType(ReconnectType.FORCE_FULL_RECONNECT)
+        val remoteVideoPub = subscribeRemoteVideo()
+        remoteVideoPub.setFecProtection(FecProtection.Fixed(FecProtectionLevel.HIGH))
+        advanceUntilIdle()
+
+        disconnectPeerConnection()
+        // Wait so that the reconnect job properly starts first.
+        testScheduler.advanceTimeBy(1000)
+        reconnectWebsocket()
+        connectPeerConnection()
+        advanceUntilIdle()
+        wsFactory.ws.clearRequests()
+
+        wsFactory.listener.onMessage(wsFactory.ws, TestData.PARTICIPANT_JOIN.toOkioByteString())
+        subscribeRemoteVideoTrack()
+        advanceUntilIdle()
+
+        val restoredPub = room.remoteParticipants.values.first()
+            .videoTrackPublications.first()
+            .first as RemoteTrackPublication
+        assertTrue(restoredPub !== remoteVideoPub)
+        assertEquals(FecProtection.Fixed(FecProtectionLevel.HIGH), restoredPub.fecProtection)
+        assertEquals(LivekitRtc.FECProtectionMode.FEC_MODE_FIXED, lastTrackSetting().fec.mode)
+        assertEquals(LivekitRtc.FECProtectionLevel.FEC_LEVEL_HIGH, lastTrackSetting().fec.level)
     }
 
     @Test

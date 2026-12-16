@@ -74,4 +74,20 @@ internal fun RtpTransceiver.sortVideoCodecPreferences(
     setCodecPreferences(matched.plus(partialMatched).plus(unmatched))
 }
 
+/**
+ * Keeps `flexfec-03` out of what this receiving video transceiver negotiates, for rooms
+ * without FlexFEC.
+ *
+ * @param receiverCapabilitiesGetter the receiver's codec capabilities.
+ */
+internal fun RtpTransceiver.excludeFlexFecFromReceiver(receiverCapabilitiesGetter: CapabilitiesGetter) {
+    try {
+        val codecs = receiverCapabilitiesGetter(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO).codecs
+            .filter { codec -> codec.name.lowercase() != FLEXFEC_CODEC_NAME }
+        setCodecPreferences(codecs)
+    } catch (e: Exception) {
+        LKLog.w(e) { "failed to exclude flexfec-03 from a video receiver" }
+    }
+}
+
 private const val FLEXFEC_CODEC_NAME = "flexfec-03"

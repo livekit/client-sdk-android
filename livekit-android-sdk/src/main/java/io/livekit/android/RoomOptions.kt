@@ -57,4 +57,9 @@ data class RoomOptions(
      * Room-wide data stream settings.
      */
     val dataStreamOptions: DataStreamOptions = DataStreamOptions(),
+
+    /**
+     * @see [Room.flexFec]
+     */
+    val flexFec: Boolean = true,
 )

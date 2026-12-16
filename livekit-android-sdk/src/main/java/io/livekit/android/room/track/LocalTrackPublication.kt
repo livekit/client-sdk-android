@@ -1,5 +1,5 @@
 /*
- * Copyright 2023-2024 LiveKit, Inc.
+ * Copyright 2023-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -18,14 +18,60 @@ package io.livekit.android.room.track
 
 import io.livekit.android.room.participant.LocalParticipant
 import io.livekit.android.room.participant.TrackPublishOptions
+import io.livekit.android.room.participant.VideoTrackPublishOptions
+import io.livekit.android.util.LKLog
 import livekit.LivekitModels
 
 class LocalTrackPublication(
     info: LivekitModels.TrackInfo,
     track: Track,
     participant: LocalParticipant,
-    val options: TrackPublishOptions,
+    options: TrackPublishOptions,
 ) : TrackPublication(info, track, participant) {
+
+    /**
+     * The options this track was published with, including changes made since, such as
+     * [setFecProtection]. A full reconnect republishes the track with these options.
+     */
+    @Volatile
+    var options: TrackPublishOptions = options
+        private set
+
+    /**
+     * The FlexFEC protection this video track sends, see [setFecProtection].
+     *
+     * [FecProtection.Disabled] for audio tracks.
+     */
+    val fecProtection: FecProtection
+        get() = (options as? VideoTrackPublishOptions)?.fecProtection ?: FecProtection.Disabled
+
+    /**
+     * Changes the FlexFEC protection this published video track sends, without renegotiation.
+     *
+     * The protection is kept in [options], so a full reconnect republishes the track with it.
+     * Repairs are only sent for tracks without simulcast, which are the only ones to negotiate
+     * `flexfec-03`. Ignored for audio tracks and when [io.livekit.android.room.Room.flexFec] is
+     * disabled.
+     *
+     * ```
+     * publication.setFecProtection(FecProtection.Fixed(FecProtectionLevel.HIGH))
+     * ```
+     */
+    fun setFecProtection(protection: FecProtection) {
+        val videoOptions = options as? VideoTrackPublishOptions
+        val videoTrack = track as? LocalVideoTrack
+        if (videoOptions == null || videoTrack == null) {
+            LKLog.w { "Cannot set FEC protection for a track that is not video" }
+            return
+        }
+        val participant = this.participant.get() as? LocalParticipant
+        if (participant != null && !participant.flexFec) {
+            LKLog.w { "Ignoring FEC protection $protection for track $sid: FlexFEC is disabled for the room" }
+            return
+        }
+        options = videoOptions.copy(fecProtection = protection)
+        videoTrack.setFecProtection(protection)
+    }
 
     /**
      * Mute or unmute the current track. Muting the track would stop audio or video from being

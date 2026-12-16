@@ -54,7 +54,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.mockito.Mockito.mock
+import org.mockito.Mockito.never
 import org.mockito.Mockito.verify
+import org.mockito.kotlin.any
+import org.mockito.kotlin.argThat
 import org.mockito.kotlin.whenever
 import org.robolectric.RobolectricTestRunner
 
@@ -209,6 +212,33 @@ class SinglePeerConnectionMockE2ETest : MockE2ETest() {
         assertTrue(transceivers.all { it.direction == RtpTransceiver.RtpTransceiverDirection.RECV_ONLY })
         assertEquals(1, transceivers.count { it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO })
         assertEquals(2, transceivers.count { it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO })
+    }
+
+    @Test
+    fun receivingVideoSectionsKeepFlexFecByDefault() = runTest {
+        connectSinglePeerConnection()
+
+        requireMediaSections(audios = 0, videos = 1)
+
+        val transceiver = publisherPeerConnection().transceivers.single()
+        verify(transceiver, never()).setCodecPreferences(any())
+    }
+
+    @Test
+    fun receivingVideoSectionsExcludeFlexFecWhenRoomDisablesIt() = runTest {
+        room.flexFec = false
+        connectSinglePeerConnection()
+
+        requireMediaSections(audios = 1, videos = 2)
+
+        val transceivers = publisherPeerConnection().transceivers
+        transceivers.filter { it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO }.forEach { transceiver ->
+            verify(transceiver).setCodecPreferences(
+                argThat { codecs -> codecs.isNotEmpty() && codecs.none { it.name.lowercase() == "flexfec-03" } },
+            )
+        }
+        val audio = transceivers.single { it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO }
+        verify(audio, never()).setCodecPreferences(any())
     }
 
     @Test

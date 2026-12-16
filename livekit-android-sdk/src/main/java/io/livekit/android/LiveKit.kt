@@ -65,27 +65,30 @@ object LiveKit {
     var enableWebRTCLogging: Boolean = false
 
     /**
-     * Enables sending FlexFEC forward error correction for published video.
+     * Enables sending FlexFEC forward error correction for published video. Enabled by default.
      *
-     * When enabled, published video tracks without simulcast offer `flexfec-03` and can send
-     * repair packets to the server, see
+     * This is a process-wide WebRTC setting that makes `flexfec-03` available to senders at all.
+     * Whether a room negotiates FlexFEC is controlled per room with [RoomOptions.flexFec]
+     * ([io.livekit.android.room.Room.flexFec]), which is the setting to use to turn FlexFEC off.
+     *
+     * When both are enabled, published video tracks without simulcast offer `flexfec-03` and can
+     * send repair packets to the server, see
      * [io.livekit.android.room.participant.BaseVideoTrackPublishOptions.fecProtection].
-     * Disabled by default.
      *
-     * This setting does not affect receiving: subscribed video tracks can always negotiate
-     * `flexfec-03` and receive repair packets, which are requested per track with
+     * This setting does not affect receiving: subscribed video tracks can negotiate `flexfec-03`
+     * and receive repair packets, which are requested per track with
      * [io.livekit.android.room.track.RemoteTrackPublication.setFecProtection].
      *
-     * This is a process-wide WebRTC setting, so it must be set before the first [Room] is
-     * created or [init] is called; later changes have no effect.
+     * It must be set before the first [Room] is created or [init] is called; later changes have
+     * no effect.
      *
      * ```
-     * LiveKit.enableFlexFec = true
+     * LiveKit.enableFlexFec = false
      * val room = LiveKit.create(appContext)
      * ```
      */
     @JvmStatic
-    var enableFlexFec: Boolean = false
+    var enableFlexFec: Boolean = true
 
     /**
      * Certain WebRTC classes need to be initialized prior to use.

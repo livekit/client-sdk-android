@@ -145,6 +145,12 @@ internal constructor(
     var screenShareTrackPublishDefaults: VideoTrackPublishDefaults by defaultsManager::screenShareTrackPublishDefaults
 
     private var republishes: List<LocalTrackPublication>? = null
+
+    /**
+     * The room's FlexFEC switch, see [io.livekit.android.room.Room.flexFec].
+     */
+    @Volatile
+    internal var flexFec: Boolean = true
     private val localTrackPublications
         get() = trackPublications.values
             .mapNotNull { it as? LocalTrackPublication }
@@ -790,13 +796,25 @@ internal constructor(
 
             if (finalOptions is VideoTrackPublishOptions) {
                 // Set preferred video codec order
-                // WebRTC does not protect simulcast senders with FlexFEC, so they don't offer it.
+                // WebRTC does not protect simulcast senders with FlexFEC, so they don't offer it,
+                // and neither does any sender in a room without FlexFEC.
                 val isSimulcast = encodings.size > 1
-                transceiver.sortVideoCodecPreferences(finalOptions.videoCodec, capabilitiesGetter, removeFlexFec = isSimulcast)
+                transceiver.sortVideoCodecPreferences(
+                    finalOptions.videoCodec,
+                    capabilitiesGetter,
+                    removeFlexFec = isSimulcast || !flexFec,
+                )
                 (track as LocalVideoTrack).codec = finalOptions.videoCodec
 
-                transceiver.applySenderParameters(finalOptions.degradationPreference, trackSource, finalOptions.fecProtection)
-                if (isSimulcast && finalOptions.fecProtection != FecProtection.Disabled) {
+                transceiver.applySenderParameters(
+                    finalOptions.degradationPreference,
+                    trackSource,
+                    effectiveFecProtection(finalOptions),
+                )
+                // Adaptive is the default, so only an explicitly chosen level is worth a warning.
+                val hasFecLevel = finalOptions.fecProtection is FecProtection.Fixed ||
+                    finalOptions.fecProtection is FecProtection.Minimum
+                if (flexFec && isSimulcast && hasFecLevel) {
                     LKLog.w { "fecProtection ${finalOptions.fecProtection} is ignored, simulcast tracks do not offer FlexFEC" }
                 }
             }
@@ -1500,7 +1518,7 @@ internal constructor(
                         transceiver.sortVideoCodecPreferences(
                             newOptions.videoCodec,
                             capabilitiesGetter,
-                            removeFlexFec = newEncodings.size > 1,
+                            removeFlexFec = newEncodings.size > 1 || !flexFec,
                         )
                         simulcastTrack.sender = transceiver.sender
 
@@ -1511,7 +1529,7 @@ internal constructor(
                         transceiver.applySenderParameters(
                             newOptions.degradationPreference,
                             resolveVideoTrackSource(track, newOptions),
-                            newOptions.fecProtection,
+                            effectiveFecProtection(newOptions),
                         )
 
                         engine.negotiatePublisher()
@@ -1600,6 +1618,13 @@ internal constructor(
             internalListener?.onTrackUnpublished(publication, this)
             eventBus.postEvent(ParticipantEvent.LocalTrackUnpublished(this, publication), scope)
         }
+    }
+
+    /**
+     * The FEC protection to send with [options]: none in a room without FlexFEC.
+     */
+    private fun effectiveFecProtection(options: BaseVideoTrackPublishOptions): FecProtection {
+        return if (flexFec) options.fecProtection else FecProtection.Disabled
     }
 
     internal suspend fun republishTracks() {
@@ -1824,13 +1849,15 @@ abstract class BaseVideoTrackPublishOptions {
 
     /**
      * Proactive FlexFEC protection this client adds to the published track,
-     * [FecProtection.Disabled] by default.
+     * [FecProtection.Adaptive] by default. It can be changed after publishing with
+     * [io.livekit.android.room.track.LocalTrackPublication.setFecProtection].
      *
      * Repair packets are sent out of the track's own bitrate, so more protection leaves less
      * bitrate for the video itself.
      *
-     * Repairs are only sent when FlexFEC was negotiated, which requires [io.livekit.android.LiveKit.enableFlexFec]
-     * and a server with upstream FlexFEC enabled. WebRTC does not protect simulcast tracks with
+     * Repairs are only sent when FlexFEC was negotiated, which requires [io.livekit.android.room.Room.flexFec]
+     * and [io.livekit.android.LiveKit.enableFlexFec], both enabled by default, and a server with upstream
+     * FlexFEC enabled. When [io.livekit.android.room.Room.flexFec] is disabled, this is ignored. WebRTC does not protect simulcast tracks with
      * FlexFEC, so a track with more than one simulcast layer does not offer `flexfec-03` and this
      * only takes effect with [simulcast] set to false.
      *
@@ -1842,7 +1869,7 @@ abstract class BaseVideoTrackPublishOptions {
      * ```
      */
     open val fecProtection: FecProtection
-        get() = FecProtection.Disabled
+        get() = FecProtection.Adaptive
 }
 
 // Remember when adding any defaults to add it in the copy constructor of VideoTrackPublishOptions.
@@ -1855,7 +1882,7 @@ data class VideoTrackPublishDefaults(
     override val degradationPreference: RtpParameters.DegradationPreference? = null,
     override val simulcastLayers: List<VideoPreset>? = null,
     override val frameMetadata: FrameMetadataPublishOptions? = null,
-    override val fecProtection: FecProtection = FecProtection.Disabled,
+    override val fecProtection: FecProtection = FecProtection.Adaptive,
 ) : BaseVideoTrackPublishOptions()
 
 data class VideoTrackPublishOptions(
@@ -1870,7 +1897,7 @@ data class VideoTrackPublishOptions(
     override val degradationPreference: RtpParameters.DegradationPreference? = null,
     override val simulcastLayers: List<VideoPreset>? = null,
     override val frameMetadata: FrameMetadataPublishOptions? = null,
-    override val fecProtection: FecProtection = FecProtection.Disabled,
+    override val fecProtection: FecProtection = FecProtection.Adaptive,
 ) : BaseVideoTrackPublishOptions(), TrackPublishOptions {
     constructor(
         name: String? = null,
