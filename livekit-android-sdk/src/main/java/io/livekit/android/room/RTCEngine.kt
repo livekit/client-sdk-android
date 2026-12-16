@@ -1335,7 +1335,12 @@ internal constructor(
         fun onJoinResponse(response: JoinResponse)
         fun reattachRemoteDataTracks() {}
         fun onAddTrack(receiver: RtpReceiver, track: MediaStreamTrack, streams: Array<out MediaStream>)
-        fun onUpdateParticipants(updates: List<LivekitModels.ParticipantInfo>)
+
+        /**
+         * @return the updates that were applied. The others came from an older session of a
+         * participant's identity and were ignored.
+         */
+        fun onUpdateParticipants(updates: List<LivekitModels.ParticipantInfo>): List<LivekitModels.ParticipantInfo>
         fun onActiveSpeakersUpdate(speakers: List<LivekitModels.SpeakerInfo>)
         fun onRemoteMuteChanged(trackSid: String, muted: Boolean)
         fun onRoomUpdate(update: LivekitModels.Room)
@@ -1494,10 +1499,20 @@ internal constructor(
     }
 
     override fun onParticipantUpdate(updates: List<LivekitModels.ParticipantInfo>, encoded: ByteArray) {
-        listener?.onUpdateParticipants(updates)
+        val applied = listener?.onUpdateParticipants(updates) ?: updates
         val identity = localParticipantIdentity
         if (identity != null) {
-            incomingDataTrackManager.handleSfuParticipantUpdate(encoded, identity)
+            // Keep ignored updates away from the data track manager too: it tracks publications by
+            // identity, so an older session's update would replace the current session's data tracks.
+            val dataTrackUpdate = if (applied.size == updates.size) {
+                encoded
+            } else {
+                with(LivekitRtc.SignalResponse.newBuilder()) {
+                    update = LivekitRtc.ParticipantUpdate.newBuilder().addAllParticipants(applied).build()
+                    build()
+                }.toByteArray()
+            }
+            incomingDataTrackManager.handleSfuParticipantUpdate(dataTrackUpdate, identity)
         }
         listener?.reattachRemoteDataTracks()
     }
