@@ -40,6 +40,7 @@ import io.livekit.android.test.mock.room.track.createMockLocalAudioTrack
 import io.livekit.android.test.util.toPBByteString
 import io.livekit.android.util.toOkioByteString
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import livekit.LivekitRtc
 import livekit.org.webrtc.MediaStreamTrack
@@ -348,7 +349,7 @@ class RoomReconnectionMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(s
         assertEquals(0.25, fecProtection.protectionFactor, 0.0)
     }
 
-    private fun fullReconnect() {
+    private fun TestScope.fullReconnect() {
         disconnectPeerConnection()
         // Wait so that the reconnect job properly starts first.
         testScheduler.advanceTimeBy(1000)
@@ -360,7 +361,7 @@ class RoomReconnectionMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(s
     private fun publishedVideoFecMode(): RtpParameters.FecProtectionMode {
         val transceiver = getPublisherPeerConnection().transceivers
             .last { it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO }
-        return requireNotNull(transceiver.sender.parameters.fecProtection).mode
+        return requireNotNull(transceiver.sender.parameters.fecProtection?.mode)
     }
 
     @Test
