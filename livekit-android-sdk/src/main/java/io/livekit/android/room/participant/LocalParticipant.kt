@@ -103,6 +103,7 @@ import livekit.org.webrtc.VideoProcessor
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Named
 import kotlin.coroutines.coroutineContext
@@ -149,7 +150,7 @@ internal constructor(
             .mapNotNull { it as? LocalTrackPublication }
             .toList()
 
-    private val jobs = mutableMapOf<LocalTrackPublication, Job>()
+    private val jobs = ConcurrentHashMap<LocalTrackPublication, Job>()
 
     // For ensuring that only one caller can execute setTrackEnabled at a time.
     // Without it, there's a potential to create multiple of the same source,
@@ -1583,6 +1584,7 @@ internal constructor(
         trackPublications = trackPublications.toMutableMap().apply { clear() }
 
         for (publication in pubs) {
+            jobs.remove(publication)?.cancel()
             internalListener?.onTrackUnpublished(publication, this)
             eventBus.postEvent(ParticipantEvent.LocalTrackUnpublished(this, publication), scope)
         }
