@@ -20,6 +20,7 @@ import io.livekit.android.dagger.InjectionNames
 import io.livekit.android.events.TrackEvent
 import io.livekit.android.events.collect
 import io.livekit.android.room.participant.RemoteParticipant
+import io.livekit.android.util.LKLog
 import io.livekit.android.util.debounce
 import io.livekit.android.util.invoke
 import kotlinx.coroutines.CoroutineDispatcher
@@ -62,6 +63,9 @@ class RemoteTrackPublication(
                 if (value is RemoteVideoTrack && value.autoManageVideo) {
                     handleVideoDimensionsChanged(value.lastDimensions)
                     handleVisibilityChanged(value.lastVisibility)
+                } else if (value is VideoTrack && requestedFecProtection != null) {
+                    // The protection requested before this subscription had a track.
+                    sendUpdateTrackSettings.invoke()
                 }
             }
         }
@@ -76,13 +80,25 @@ class RemoteTrackPublication(
     private var fps: Int? = null
 
     /**
-     * The FlexFEC protection requested with [setFecProtection].
+     * The FlexFEC protection requested for this track: [FecProtection.Adaptive] for video
+     * tracks by default, see [setFecProtection].
      */
     val fecProtection: FecProtection
         get() = requestedFecProtection ?: FecProtection.Disabled
 
-    // null until requested, so updates leave the server's setting unchanged
-    private var requestedFecProtection: FecProtection? = null
+    /**
+     * The protection last requested, null until requested, so updates leave the server's
+     * setting unchanged.
+     */
+    @Volatile
+    internal var requestedFecProtection: FecProtection? = null
+        private set
+
+    /**
+     * The room's FlexFEC switch, see [io.livekit.android.room.Room.flexFec].
+     */
+    @Volatile
+    internal var flexFecEnabled: Boolean = true
 
     var subscriptionAllowed: Boolean = true
         internal set
@@ -220,20 +236,37 @@ class RemoteTrackPublication(
      * cost of extra bandwidth. The protection changes without renegotiation, and is applied even
      * when the track's quality is managed by adaptive stream.
      *
-     * Repairs are only sent when the server has downstream FlexFEC enabled and FlexFEC was
-     * negotiated, which requires [io.livekit.android.LiveKit.enableFlexFec]. Otherwise the request
-     * has no effect.
+     * With [io.livekit.android.room.Room.flexFec] enabled, the default, every subscribed video
+     * track requests [FecProtection.Adaptive] until this changes it; when disabled, the request is
+     * ignored. The setting can be made before the track is subscribed, and is kept across
+     * resubscriptions and full reconnects.
+     *
+     * Repairs are only sent when the server has downstream FlexFEC enabled; otherwise the request
+     * has no effect. Receiving does not depend on [io.livekit.android.LiveKit.enableFlexFec], which
+     * only controls sending FlexFEC for published video.
      *
      * ```
      * publication.setFecProtection(FecProtection.Minimum(FecProtectionLevel.MEDIUM))
      * ```
      */
     fun setFecProtection(protection: FecProtection) {
-        if (!subscribed || track !is VideoTrack || protection == requestedFecProtection) {
+        if (kind != Track.Kind.VIDEO) {
+            LKLog.w { "Cannot set FEC protection for a track that is not video" }
+            return
+        }
+        if (!flexFecEnabled) {
+            LKLog.w { "Ignoring FEC protection $protection for track $sid: FlexFEC is disabled for the room" }
+            return
+        }
+        if (protection == requestedFecProtection) {
             return
         }
         requestedFecProtection = protection
-        sendUpdateTrackSettings.invoke()
+        if (subscribed && track is VideoTrack) {
+            // Debounced, and the update reads the protection when it is sent, so the latest
+            // request is the one that reaches the server.
+            sendUpdateTrackSettings.invoke()
+        }
     }
 
     private fun handleVisibilityChanged(isVisible: Boolean) {
