@@ -150,7 +150,7 @@ internal fun isTrustedRegionUrl(url: String): Boolean {
     val uri = try {
         URI(url)
     } catch (e: URISyntaxException) {
-        LKLog.w(e) { "Ignoring region url that could not be parsed: $url" }
+        LKLog.w(e, telemetryMessage = "Ignoring a region url that could not be parsed") { "Ignoring region url that could not be parsed: $url" }
         return false
     }
     val scheme = uri.scheme?.lowercase() ?: return false

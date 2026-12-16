@@ -28,8 +28,10 @@ import io.livekit.android.room.participant.RpcHandler
 import io.livekit.android.room.participant.RpcInvocationData
 import io.livekit.android.rpc.RpcError
 import io.livekit.android.util.LKLog
+import io.livekit.android.util.LoggingLevel
 import io.livekit.android.util.byteLength
 import io.livekit.android.util.rethrowIfCancellationSignal
+import kotlinx.coroutines.CancellationException
 import livekit.LivekitModels
 import livekit.LivekitModels.DataPacket
 import java.util.Collections
@@ -84,7 +86,7 @@ class RpcServerManager @Inject constructor(
 
         publishRpcAck(callerIdentity, requestId).also { result ->
             if (result.isFailure) {
-                LKLog.w(result.exceptionOrNull()) { "Error sending ack for request $requestId." }
+                LKLog.w(result.exceptionOrNull(), telemetryMessage = "Error sending an RPC ack") { "Error sending ack for request $requestId." }
                 return
             }
         }
@@ -122,7 +124,7 @@ class RpcServerManager @Inject constructor(
         }
 
         if (method.isNullOrEmpty() || responseTimeoutMs == null || version == null) {
-            LKLog.w {
+            LKLog.w(null, telemetryMessage = "RPC v2 request stream malformed") {
                 "RPC v2 request stream malformed for $requestId: " +
                     "method=$method, responseTimeoutMs=$responseTimeoutMs, version=$version"
             }
@@ -137,7 +139,7 @@ class RpcServerManager @Inject constructor(
 
         publishRpcAck(callerIdentity, requestId).also { result ->
             if (result.isFailure) {
-                LKLog.w(result.exceptionOrNull()) { "Error sending ack for request $requestId." }
+                LKLog.w(result.exceptionOrNull(), telemetryMessage = "Error sending an RPC ack") { "Error sending ack for request $requestId." }
                 return
             }
         }
@@ -150,7 +152,7 @@ class RpcServerManager @Inject constructor(
         val payload = try {
             receiver.readAll().joinToString(separator = "")
         } catch (e: Throwable) {
-            LKLog.w(e) { "Error reading RPC request payload for $requestId" }
+            LKLog.w(e, telemetryMessage = "Error reading an RPC request payload") { "Error reading RPC request payload for $requestId" }
             sendErrorResponse(
                 callerIdentity,
                 requestId,
@@ -198,7 +200,8 @@ class RpcServerManager @Inject constructor(
             val responseError = if (e is RpcError) {
                 e
             } else {
-                LKLog.w(e) {
+                // The method and the handler's exception are the app's: telemetry gets neither.
+                LKLog.w(e, telemetryMessage = "RPC handler returned an unexpected error") {
                     "Uncaught error returned by RPC handler for $method. Returning APPLICATION_ERROR instead."
                 }
                 RpcError.BuiltinRpcError.APPLICATION_ERROR.create()
@@ -225,7 +228,7 @@ class RpcServerManager @Inject constructor(
         if (callerProtocol >= ClientProtocolVersion.DATA_STREAM_RPC.value) {
             val publishResult = publishRpcResponseV2(callerIdentity, requestId, payload)
             if (publishResult.isFailure) {
-                LKLog.w(publishResult.exceptionOrNull()) {
+                LKLog.w(publishResult.exceptionOrNull(), telemetryMessage = "Error sending an RPC v2 response stream") {
                     "Error sending v2 response stream for $requestId"
                 }
             }
@@ -234,7 +237,7 @@ class RpcServerManager @Inject constructor(
 
         // v1 caller: payload-size guard required (no chunking).
         if (payload.byteLength() > MAX_V1_PAYLOAD_BYTES) {
-            LKLog.w { "RPC v1 response payload too large for request $requestId." }
+            LKLog.w(null, telemetryMessage = "RPC v1 response payload too large") { "RPC v1 response payload too large for request $requestId." }
             sendErrorResponse(
                 callerIdentity,
                 requestId,
@@ -245,7 +248,7 @@ class RpcServerManager @Inject constructor(
 
         publishRpcResponseV1(callerIdentity, requestId, payload, null).also { result ->
             if (result.isFailure) {
-                LKLog.w(result.exceptionOrNull()) { "Error sending response for request $requestId." }
+                LKLog.w(result.exceptionOrNull(), telemetryMessage = "Error sending an RPC response") { "Error sending response for request $requestId." }
             }
         }
     }
@@ -260,7 +263,7 @@ class RpcServerManager @Inject constructor(
     ) {
         publishRpcResponseV1(callerIdentity, requestId, null, error).also { result ->
             if (result.isFailure) {
-                LKLog.w(result.exceptionOrNull()) {
+                LKLog.w(result.exceptionOrNull(), telemetryMessage = "Error sending an RPC error response") {
                     "Error sending error response for request $requestId."
                 }
             }
@@ -305,6 +308,9 @@ class RpcServerManager @Inject constructor(
                     attributes = mapOf(RpcRequestAttrs.REQUEST_ID to requestId),
                 ),
             )
+        } catch (e: CancellationException) {
+            LKLog.appLog(LoggingLevel.WARN, e) { "Error sending v2 response stream for $requestId" }
+            throw e
         } catch (e: Throwable) {
             return Result.failure(e)
         }

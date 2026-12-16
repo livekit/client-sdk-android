@@ -78,7 +78,9 @@ internal constructor(
             track.attachFrameMetadataTransformer(transformer)
             track.frameMetadataStampState.arm(options)
             if (track.frameMetadataStamper == null) {
-                LKLog.w { "Track ${track.name} has no frame metadata stamping processor; only values set on its frames will be sent." }
+                LKLog.w(null, "Track has no frame metadata stamping processor.") {
+                    "Track ${track.name} has no frame metadata stamping processor; only values set on its frames will be sent."
+                }
             }
             published[track] = Entry(transformer)
         }

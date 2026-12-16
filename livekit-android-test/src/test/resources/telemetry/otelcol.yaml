@@ -1,0 +1,24 @@
+# Collector for the telemetry end-to-end test (TelemetryMockE2ETest): accepts OTLP/HTTP on this
+# run's port and writes every request as one JSON line to this run's capture file, which the test
+# reads back. Both are required, so no two runs share a collector or a file. Run:
+#   LK_TELEMETRY_COLLECTOR_PORT=<port> LK_TELEMETRY_CAPTURE=<new file> \
+#     otelcol-contrib --config livekit-android-test/src/test/resources/telemetry/otelcol.yaml
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:${env:LK_TELEMETRY_COLLECTOR_PORT}
+exporters:
+  file:
+    path: ${env:LK_TELEMETRY_CAPTURE}
+service:
+  telemetry:
+    metrics:
+      level: none
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [file]
+    traces:
+      receivers: [otlp]
+      exporters: [file]

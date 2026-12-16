@@ -1,5 +1,5 @@
 /*
- * Copyright 2024 LiveKit, Inc.
+ * Copyright 2024-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -17,7 +17,8 @@
 package io.livekit.android.audio
 
 import android.media.AudioFormat
-import io.livekit.android.util.LKLog
+import io.livekit.android.util.LoggingLevel
+import io.livekit.android.util.Repeats
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -28,6 +29,10 @@ import kotlin.math.min
  * A convenience class that handles mixing the microphone data and custom audio data.
  */
 abstract class MixerAudioBufferCallback : AudioBufferCallback {
+    private val unsupportedFormats = Repeats()
+
+    /** Warn for each unsupported buffer and sample telemetry with [Repeats]. */
+    internal fun unsupportedFormat(audioFormat: Int) = unsupportedFormats.log(LoggingLevel.WARN) { "Unsupported audio format: $audioFormat" }
 
     class BufferResponse(
         /**
@@ -38,7 +43,9 @@ abstract class MixerAudioBufferCallback : AudioBufferCallback {
          * The capture time stamp in nanoseconds, or null if not available.
          */
         val captureTimeNs: Long? = null,
-    )
+    ) {
+        internal var unsupportedFormatReported = false
+    }
 
     final override fun onBuffer(buffer: ByteBuffer, audioFormat: Int, channelCount: Int, sampleRate: Int, bytesRead: Int, captureTimeNs: Long): Long {
         val response = onBufferRequest(buffer, audioFormat, channelCount, sampleRate, bytesRead, captureTimeNs)
@@ -65,7 +72,7 @@ abstract class MixerAudioBufferCallback : AudioBufferCallback {
                 }
 
                 else -> {
-                    LKLog.w { "Unsupported audio format: $audioFormat" }
+                    if (!response.unsupportedFormatReported) unsupportedFormat(audioFormat)
                 }
             }
         }

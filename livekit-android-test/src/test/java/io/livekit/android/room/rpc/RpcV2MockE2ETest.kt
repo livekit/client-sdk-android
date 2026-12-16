@@ -19,6 +19,7 @@ package io.livekit.android.room.rpc
 import com.google.protobuf.ByteString
 import io.livekit.android.room.ClientProtocolVersion
 import io.livekit.android.room.RTCEngine
+import io.livekit.android.room.datastream.outgoing.OutgoingDataStreamManager
 import io.livekit.android.room.participant.Participant
 import io.livekit.android.rpc.RpcError
 import io.livekit.android.test.MockE2ETest
@@ -27,6 +28,9 @@ import io.livekit.android.test.mock.MockPeerConnection
 import io.livekit.android.test.mock.TestData
 import io.livekit.android.test.mock.TestData.REMOTE_PARTICIPANT
 import io.livekit.android.test.util.toDataChannelBuffer
+import io.livekit.android.util.LKLog
+import io.livekit.android.util.LoggingLevel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import livekit.LivekitModels
@@ -37,9 +41,14 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.mockito.kotlin.any
+import org.mockito.kotlin.doReturn
+import org.mockito.kotlin.doSuspendableAnswer
+import org.mockito.kotlin.mock
 import org.robolectric.ParameterizedRobolectricTestRunner
 
 @ExperimentalCoroutinesApi
@@ -56,6 +65,33 @@ class RpcV2MockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePeerCo
         pubDataChannel = pubPeerConnection.dataChannels[RTCEngine.RELIABLE_DATA_CHANNEL_LABEL] as MockDataChannel
 
         subDataChannel = openIncomingDataChannel()
+    }
+
+    @Test
+    fun cancelledResponseStreamOpenWarnsLocallyAndPropagates() = runTest {
+        val cancelled = CancellationException("stream open cancelled")
+        val engine = mock<RTCEngine> { onBlocking { sendData(any()) } doReturn Result.success(Unit) }
+        val streams = mock<OutgoingDataStreamManager> { onBlocking { streamText(any()) } doSuspendableAnswer { throw cancelled } }
+        val manager = RpcServerManager(engine, streams)
+        manager.getRemoteClientProtocol = { ClientProtocolVersion.DATA_STREAM_RPC.value }
+        manager.registerRpcMethod("method") { "response" }
+        val request = LivekitModels.RpcRequest.newBuilder().setVersion(RPC_VERSION_V1).setMethod("method").setId("id").build()
+        val previous = LKLog.logger
+        val level = LKLog.loggingLevel
+        val logged = mutableListOf<Triple<LoggingLevel, Throwable?, String>>()
+        try {
+            LKLog.loggingLevel = LoggingLevel.WARN
+            LKLog.logger = object : LKLog.Logger {
+                override fun log(priority: LoggingLevel, t: Throwable?, message: String) {
+                    logged += Triple(priority, t, message)
+                }
+            }
+            assertSame(cancelled, runCatching { manager.handleIncomingRpcRequest(Participant.Identity("peer"), request) }.exceptionOrNull())
+            assertEquals(listOf(Triple(LoggingLevel.WARN, cancelled, "Error sending v2 response stream for id")), logged)
+        } finally {
+            LKLog.logger = previous
+            LKLog.loggingLevel = level
+        }
     }
 
     /** Add the test's remote participant as a v2 (data-stream-capable) client. */

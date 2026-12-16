@@ -28,20 +28,28 @@ import io.livekit.android.room.track.Track
 import io.livekit.android.room.util.SignalUrlBuilder
 import io.livekit.android.stats.NetworkInfo
 import io.livekit.android.stats.getClientInfo
+import io.livekit.android.telemetry.RTCTelemetry
+import io.livekit.android.telemetry.Telemetry
+import io.livekit.android.telemetry.guarded
 import io.livekit.android.util.CloseableCoroutineScope
 import io.livekit.android.util.Either
 import io.livekit.android.util.LKLog
+import io.livekit.android.util.LoggingLevel
 import io.livekit.android.util.TimeoutException
 import io.livekit.android.util.rethrowIfCancellationSignal
 import io.livekit.android.util.toWebsocketUrl
 import io.livekit.android.util.withDeadline
 import io.livekit.android.webrtc.toProtoSessionDescription
+import io.livekit.ffi.TelemetryScope
+import io.livekit.ffi.TelemetrySpan
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asContextElement
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
@@ -64,6 +72,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
+import uniffi.livekit_telemetry.SpanStep
 import java.util.Date
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -108,6 +117,45 @@ constructor(
 
     @Volatile
     private var joinContinuation: CancellableContinuation<ConnectResult>? = null
+
+    /** The Room's open `lk.connect` span, for the signaling checkpoints; null outside the user-initiated connect. */
+    internal var connectSpan: TelemetrySpan? = null
+        set(value) {
+            // A new span is a new attempt before its handshake exists: an older socket stamps nothing on it.
+            // The replaced span is not kept: an old attempt's identity is all a later callback needs.
+            attempt.span = null
+            if (value != null) attempt = Attempt(value)
+            field = value
+        }
+
+    /** The Room's telemetry scope: signal responses drive the Room's handlers, whose records are filed under it. */
+    internal var telemetryScope: TelemetryScope? = null
+
+    /** The Room's RTC instrument, for a manual subscribe's intent. */
+    internal var rtcTelemetry: RTCTelemetry? = null
+
+    /**
+     * The current telemetry attempt, an identity renewed by each [connectSpan] and handshake.
+     * A socket's callbacks run bound to their handshake's identity, so telemetry tells an older
+     * socket's (same server or not) without keeping its request. Delivery itself is unchanged.
+     */
+    @Volatile
+    private var attempt = Attempt(null)
+
+    /** One attempt and the `lk.connect` span it began under, bound together: a check passed stamps only that span. */
+    private class Attempt(@Volatile var span: TelemetrySpan?)
+
+    /** The attempt whose socket callback, or queued response, this thread runs; null outside one. */
+    private val callbackAttempt = ThreadLocal<Attempt?>()
+
+    /** The attempt whose join its caller cancelled: its socket's errors reach only the app's logger. */
+    @Volatile
+    private var cancelledAttempt: Attempt? = null
+
+    /** Whether the last JOIN came from the current attempt's socket; only then it is that attempt's, for telemetry. */
+    @Volatile
+    internal var lastJoinCurrent = true
+        private set
     private lateinit var coroutineScope: CloseableCoroutineScope
 
     /**
@@ -207,7 +255,7 @@ constructor(
             LKLog.i { "connecting to $wsUrlString" }
         }
 
-        coroutineScope = CloseableCoroutineScope(SupervisorJob() + ioDispatcher)
+        coroutineScope = CloseableCoroutineScope(SupervisorJob() + ioDispatcher + Telemetry.currentScope.asContextElement(telemetryScope))
         lastUrl = wsUrlString
         lastOptions = options
         lastRoomOptions = roomOptions
@@ -217,6 +265,9 @@ constructor(
             .addHeader("Authorization", "Bearer $token")
             .build()
 
+        val handshake = Attempt(connectSpan).also { attempt = it }
+        // The deadline below cancels only itself: its timeout leaves the caller active and is a real failure.
+        val caller = currentCoroutineContext()[Job]
         return withDeadline(SIGNAL_CONNECT_TIMEOUT.milliseconds) {
             suspendCancellableCoroutine { cont ->
                 // Wait for join response through WebSocketListener
@@ -226,9 +277,10 @@ constructor(
                     // onFailure will handle cleanup.
                     LKLog.v { "connect cancelled, abort websocket" }
                     joinContinuation = null
+                    if (caller?.isCancelled != false) cancelledAttempt = handshake
                     currentWs?.cancel()
                 }
-                currentWs = websocketFactory.newWebSocket(request, this@SignalClient)
+                currentWs = websocketFactory.newWebSocket(request, AttemptListener(handshake))
             }
         }
     }
@@ -295,7 +347,7 @@ constructor(
                 responseFlowJob = coroutineScope.launch {
                     responseFlow.collect { incoming ->
                         responseFlow.resetReplayCache()
-                        handleSignalResponseImpl(incoming.ws, incoming.response, incoming.encoded)
+                        inAttempt(incoming.attempt) { handleSignalResponseImpl(incoming.ws, incoming.response, incoming.encoded) }
                     }
                 }
             }
@@ -328,6 +380,43 @@ constructor(
     }
 
     // --------------------------------- WebSocket Listener --------------------------------------//
+    override fun onOpen(webSocket: WebSocket, response: Response) {
+        // Read once: a newer attempt installed after this check cannot redirect the stamp to its span.
+        val current = attempt
+        val bound = callbackAttempt.get() ?: current
+        if (bound === current) {
+            guarded { bound.span?.takeIf { it === connectSpan }?.step(SpanStep.WsOpen) }
+        }
+    }
+
+    /**
+     * False while this thread runs a callback of an attempt that a newer span or handshake replaced:
+     * telemetry must not file it under the current session.
+     */
+    internal fun isCurrentAttempt(): Boolean = callbackAttempt.get()?.let { it === attempt } ?: true
+
+    private inline fun <T> inAttempt(id: Attempt?, block: () -> T): T {
+        // Nested: a LEAVE's engine close closes the current socket, whose close may run on this thread.
+        val outer = callbackAttempt.get()
+        callbackAttempt.set(id)
+        try {
+            return block()
+        } finally {
+            callbackAttempt.set(outer)
+        }
+    }
+
+    /** One handshake's socket listener: this client's, with the callbacks bound to [id]. */
+    private inner class AttemptListener(private val id: Attempt) : WebSocketListener() {
+        override fun onOpen(webSocket: WebSocket, response: Response) = inAttempt(id) { this@SignalClient.onOpen(webSocket, response) }
+        override fun onMessage(webSocket: WebSocket, text: String) = inAttempt(id) { this@SignalClient.onMessage(webSocket, text) }
+        override fun onMessage(webSocket: WebSocket, bytes: ByteString) = inAttempt(id) { this@SignalClient.onMessage(webSocket, bytes) }
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) = inAttempt(id) { this@SignalClient.onClosing(webSocket, code, reason) }
+        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = inAttempt(id) { this@SignalClient.onClosed(webSocket, code, reason) }
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) =
+            inAttempt(id) { this@SignalClient.onFailure(webSocket, t, response) }
+    }
+
     override fun onMessage(webSocket: WebSocket, text: String) {
         if (webSocket != currentWs) {
             // Possibly message from old websocket, discard.
@@ -368,6 +457,9 @@ constructor(
         if (webSocket != currentWs) {
             return
         }
+        // Its caller cancelled this attempt: the app's logger still gets its errors, telemetry does not.
+        val failureAttempt = callbackAttempt.get() ?: attempt
+        val failureSpan = failureAttempt.span
         var reason: String? = null
         // The validate endpoint explains a rejected handshake; its status wins over the
         // handshake's when it answers with an error.
@@ -393,7 +485,10 @@ constructor(
                 body?.close()
             }
         } catch (e: Throwable) {
-            LKLog.e(e) { "failed to validate connection" }
+            LKLog.appLog(LoggingLevel.ERROR, e) { "failed to validate connection" }
+            if (failureAttempt !== cancelledAttempt && failureAttempt === attempt) {
+                Telemetry.log(LoggingLevel.ERROR, null, "Failed to validate connection", telemetryScope, failureSpan)
+            }
         }
 
         val wasConnected = isConnected
@@ -404,16 +499,15 @@ constructor(
         val joinCont = joinContinuation
         joinContinuation = null
 
-        if (reason != null) {
-            LKLog.e(t) { "websocket failure: $reason" }
-        } else {
-            LKLog.e(t) { "websocket failure: $response" }
+        LKLog.appLog(LoggingLevel.ERROR, t) { "websocket failure: ${reason ?: response}" }
+        if (failureAttempt !== cancelledAttempt && failureAttempt === attempt) {
+            Telemetry.log(LoggingLevel.ERROR, null, "Websocket failure", telemetryScope, failureSpan)
         }
 
         if (joinCont != null) {
             // The caller of join/reconnect receives the error through the continuation and decides
             // whether to retry or report it, so the listener is not notified here.
-            joinCont.resumeWithException(RoomException.ConnectException(reason ?: t.localizedMessage, t, statusCode))
+            joinCont.resumeWithException(RoomException.ConnectException(reason ?: t.localizedMessage, t, statusCode).also { it.fromWebSocketFailure = true })
         } else {
             listener?.onError(if (reason != null) Exception(reason) else t)
         }
@@ -455,6 +549,7 @@ constructor(
     }
 
     fun sendOffer(offer: SessionDescription, offerId: Int) {
+        guarded { connectSpan?.step(SpanStep.OfferSent) }
         val sd = offer.toProtoSessionDescription(offerId)
         val request = LivekitRtc.SignalRequest.newBuilder()
             .setOffer(sd)
@@ -464,6 +559,7 @@ constructor(
     }
 
     fun sendAnswer(answer: SessionDescription, offerId: Int) {
+        guarded { connectSpan?.step(SpanStep.AnswerSent) }
         val sd = answer.toProtoSessionDescription(offerId)
         val request = LivekitRtc.SignalRequest.newBuilder()
             .setAnswer(sd)
@@ -781,14 +877,15 @@ constructor(
     private fun sendRequestImpl(request: LivekitRtc.SignalRequest) {
         LKLog.v { "sending request: $request" }
         if (!isConnected || currentWs == null) {
-            LKLog.w { "not connected, could not send request $request" }
+            // The request can carry SDP, ICE candidates and app metadata: its detail stays local.
+            LKLog.w(null, telemetryMessage = "Not connected, could not send a signal request") { "not connected, could not send request $request" }
             return
         }
         val message = request.toByteArray().toByteString()
         val sent = currentWs?.send(message) ?: false
 
         if (!sent) {
-            LKLog.e { "error sending request: $request" }
+            LKLog.e(null, telemetryMessage = "Error sending a signal request") { "error sending request: $request" }
         }
     }
 
@@ -819,6 +916,7 @@ constructor(
                     version = serverVersion
                 )
                 lastJoinEncoded = encoded
+                lastJoinCurrent = isCurrentAttempt()
                 joinContinuation?.resumeWith(Result.success(ConnectResult.Join(response.join)))
                 joinContinuation = null
             } else if (response.hasLeave()) {
@@ -859,13 +957,13 @@ constructor(
                     shouldProcessMessage = true
                 }
             } else {
-                LKLog.e { "Received response while not connected. $response" }
+                LKLog.e(null, telemetryMessage = "Received a signal response while not connected") { "Received response while not connected. $response" }
             }
             if (!shouldProcessMessage) {
                 return
             }
         }
-        responseFlow.tryEmit(IncomingSignal(ws, response, encoded))
+        responseFlow.tryEmit(IncomingSignal(ws, response, encoded, callbackAttempt.get()))
     }
 
     private fun handleSignalResponseImpl(ws: WebSocket, response: LivekitRtc.SignalResponse, encoded: ByteArray) {
@@ -1153,6 +1251,8 @@ constructor(
         val ws: WebSocket,
         val response: LivekitRtc.SignalResponse,
         val encoded: ByteArray,
+        /** The attempt whose socket it arrived on, for telemetry. */
+        val attempt: Attempt?,
     )
 
     /**

@@ -17,9 +17,13 @@
 package io.livekit.android.room
 
 import android.content.Context
+import android.media.AudioManager
 import android.net.ConnectivityManager.NetworkCallback
 import android.net.Network
 import androidx.test.core.app.ApplicationProvider
+import com.twilio.audioswitch.AudioDeviceChangeListener
+import io.livekit.android.audio.AudioHandler
+import io.livekit.android.audio.AudioSwitchHandler
 import io.livekit.android.audio.NoAudioHandler
 import io.livekit.android.audio.NoAudioRecordPrewarmer
 import io.livekit.android.audio.NoopCommunicationWorkaround
@@ -76,6 +80,7 @@ import org.mockito.kotlin.doSuspendableAnswer
 import org.mockito.kotlin.stub
 import org.mockito.kotlin.whenever
 import org.robolectric.RobolectricTestRunner
+import uniffi.livekit_telemetry.TelemetryReconnectReason
 
 @ExperimentalCoroutinesApi
 @RunWith(RobolectricTestRunner::class)
@@ -109,6 +114,8 @@ class RoomTest {
         override fun create(dynacast: Boolean): LocalParticipant {
             return Mockito.mock(LocalParticipant::class.java)
                 .apply {
+                    // A real participant's sid is empty until the join; the mock's value class getter would be null.
+                    doReturn("").whenever(this).sid
                     whenever(this.events).thenReturn(
                         object : EventListenable<ParticipantEvent> {
                             override val events: SharedFlow<ParticipantEvent> = MutableSharedFlow()
@@ -118,7 +125,7 @@ class RoomTest {
         }
     }
 
-    lateinit var room: Room
+    val room by lazy { createRoom(NoAudioHandler()) }
     lateinit var dataStreams: DataStreams
 
     @Before
@@ -136,7 +143,10 @@ class RoomTest {
             },
         )
         whenever(incomingDataTrackManager.snapshotRemoteTracks()).thenReturn(emptyList())
-        room = Room(
+    }
+
+    private fun createRoom(audioHandler: AudioHandler): Room =
+        Room(
             context = context,
             engine = rtcEngine,
             eglBase = eglBase,
@@ -144,7 +154,7 @@ class RoomTest {
             defaultsManager = DefaultsManager(),
             defaultDispatcher = coroutineRule.dispatcher,
             ioDispatcher = coroutineRule.dispatcher,
-            audioHandler = NoAudioHandler(),
+            audioHandler = audioHandler,
             closeableManager = CloseableManager(),
             e2EEManagerFactory = e2EEManagerFactory,
             communicationWorkaround = NoopCommunicationWorkaround(),
@@ -176,7 +186,6 @@ class RoomTest {
             frameMetadataManager = FrameMetadataManager(frameTransformerFactory.factory),
             frameTransformerInstaller = FrameTransformerInstaller(frameTransformerFactory.factory),
         )
-    }
 
     private val frameTransformerFactory = MockFrameTransformerFactory()
 
@@ -197,6 +206,41 @@ class RoomTest {
             url = TestData.EXAMPLE_URL,
             token = "",
         )
+    }
+
+    @Test
+    fun focusListenerCanReleaseTheLastRoomDuringDispatch() {
+        val handler = AudioSwitchHandler(context)
+        lateinit var owner: Room
+        var releases = 0
+        handler.registerOnAudioFocusChangeListener {
+            releases++
+            owner.release()
+        }
+        owner = createRoom(handler)
+        assertTrue("the Room registered telemetry", owner.telemetryScope != null)
+
+        val getter = handler.javaClass.getDeclaredMethod("getOnAudioFocusChangeDispatcher").apply { isAccessible = true }
+        (getter.invoke(handler) as AudioManager.OnAudioFocusChangeListener).onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS)
+        assertEquals(1, releases)
+    }
+
+    @Test
+    fun routeListenerCanReleaseTheLastRoomDuringDispatch() {
+        val handler = AudioSwitchHandler(context)
+        lateinit var owner: Room
+        var releases = 0
+        handler.registerAudioDeviceChangeListener { _, _ ->
+            releases++
+            owner.release()
+        }
+        owner = createRoom(handler)
+        assertTrue("the Room registered telemetry", owner.telemetryScope != null)
+
+        val getter = handler.javaClass.getDeclaredMethod("getAudioDeviceChangeDispatcher").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        (getter.invoke(handler) as AudioDeviceChangeListener).invoke(emptyList(), null)
+        assertEquals(1, releases)
     }
 
     @Test
@@ -245,7 +289,7 @@ class RoomTest {
             callback.onAvailable(network)
         }
 
-        Mockito.verify(rtcEngine).reconnect()
+        Mockito.verify(rtcEngine).reconnect(TelemetryReconnectReason.NETWORK_CHANGED)
     }
 
     @Test

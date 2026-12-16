@@ -36,10 +36,14 @@ import io.livekit.android.test.mock.room.datatrack.MockRemoteDataTrackManagerFac
 import io.livekit.android.test.util.toPBByteString
 import io.livekit.android.util.flow
 import io.livekit.android.util.toOkioByteString
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.takeWhile
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import livekit.LivekitRtc
 import livekit.org.webrtc.PeerConnection
 import okhttp3.Protocol
@@ -120,6 +124,7 @@ abstract class MockE2ETest(
     }
 
     suspend fun connectSignal(joinResponse: LivekitRtc.SignalResponse = TestData.JOIN) {
+        awaitEndedSession()
         val job = coroutineRule.scope.launch {
             room.connect(
                 url = TestData.EXAMPLE_URL,
@@ -129,6 +134,16 @@ abstract class MockE2ETest(
         }
         prepareSignal(joinResponse)
         job.join()
+    }
+
+    /**
+     * Waits, in real time, for the last session's scope to end. Its telemetry poller ends on a
+     * real thread, and a connect waiting for it would resume there (the test dispatcher is
+     * unconfined), racing the mock signal.
+     */
+    fun awaitEndedSession() = runBlocking {
+        val scope = Room::class.java.getDeclaredField("coroutineScope").apply { isAccessible = true }.get(room) as CoroutineScope?
+        withTimeout(5_000) { scope?.coroutineContext?.job?.join() }
     }
 
     suspend fun prepareSignal(joinResponse: LivekitRtc.SignalResponse = TestData.JOIN) {

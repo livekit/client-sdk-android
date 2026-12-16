@@ -49,6 +49,12 @@
   <fields>;
 }
 
+# Telemetry
+#########################################
+# Telemetry exports an SDK exception's class name as error.type. Keep the names, or a release
+# build reports R8's "M" for every TrackException that R8 merged into one class.
+-keepnames class io.livekit.android.** extends java.lang.Throwable
+
 # JNA (UniFFI data track bindings)
 #########################################
 # libjnidispatch looks up JNA's classes and fields by name, and JNA reads the bindings'

@@ -1,5 +1,5 @@
 /*
- * Copyright 2025 LiveKit, Inc.
+ * Copyright 2025-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -28,6 +28,7 @@ import io.livekit.android.track.processing.video.shader.createBoxBlurShader
 import io.livekit.android.track.processing.video.shader.createCompsiteShader
 import io.livekit.android.track.processing.video.shader.createResampler
 import io.livekit.android.util.LKLog
+import io.livekit.android.util.LoggingLevel
 import livekit.org.webrtc.GlTextureFrameBuffer
 import livekit.org.webrtc.GlUtil
 import livekit.org.webrtc.RendererCommon
@@ -89,9 +90,27 @@ class VirtualBackgroundTransformer(
     lateinit var finalMaskFrameBuffers: List<GlTextureFrameBuffer>
 
     var initialized = false
+    private var reportedShaderFailure = false
 
     fun initialize() {
-        LKLog.e { "initialize shaders" }
+        appError("initialize shaders")
+        try {
+            initializeShaders()
+        } catch (e: RuntimeException) {
+            val message = "Failed to initialize the virtual background shaders"
+            if (reportedShaderFailure) {
+                appError(message, e)
+            } else {
+                reportedShaderFailure = true
+                LKLog.e(e) { message }
+            }
+            throw e
+        }
+        reportedShaderFailure = false
+        initialized = true
+    }
+
+    private fun initializeShaders() {
         compositeShader = createCompsiteShader()
         blurShader = createBlurShader()
         boxBlurShader = createBoxBlurShader()
@@ -110,7 +129,6 @@ class VirtualBackgroundTransformer(
         finalMaskFrameBuffers = listOf(GlTextureFrameBuffer(GLES20.GL_RGBA), GlTextureFrameBuffer(GLES20.GL_RGBA))
 
         GlUtil.checkNoGLES2Error("VirtualBackgroundTransformer.initialize")
-        initialized = true
     }
 
     override fun drawOes(
@@ -123,7 +141,7 @@ class VirtualBackgroundTransformer(
         viewportWidth: Int,
         viewportHeight: Int,
     ) {
-        LKLog.e { "drawOes" }
+        appError("drawOes")
         if (!initialized) {
             initialize()
         }
@@ -281,4 +299,8 @@ class VirtualBackgroundTransformer(
     private fun checkNoError(message: String) {
         GlUtil.checkNoGLES2Error("$TAG.$message")
     }
+}
+
+private fun appError(message: String, e: Throwable? = null) {
+    if (LoggingLevel.ERROR >= LKLog.loggingLevel) LKLog.logger?.log(LoggingLevel.ERROR, e, message)
 }

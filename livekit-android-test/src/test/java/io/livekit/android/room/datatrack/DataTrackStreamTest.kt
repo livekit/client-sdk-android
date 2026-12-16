@@ -51,6 +51,8 @@ private class FakeFfiStream : FfiDataTrackStream {
     fun end() {
         frames.close()
     }
+
+    override fun closeStream() = end()
 }
 
 class DataTrackStreamTest : BaseTest() {

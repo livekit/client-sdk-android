@@ -1,5 +1,5 @@
 /*
- * Copyright 2024-2025 LiveKit, Inc.
+ * Copyright 2024-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -17,12 +17,38 @@
 package io.livekit.android.audio
 
 import android.media.AudioFormat
+import io.livekit.android.util.LKLog
+import io.livekit.android.util.LoggingLevel
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 class MixerAudioBufferCallbackTest {
+
+    @Test
+    fun anUnsupportedFormatKeepsItsAppWarningOnEveryBuffer() {
+        val logged = mutableListOf<Pair<LoggingLevel, String>>()
+        val logger = LKLog.logger
+        val level = LKLog.loggingLevel
+        LKLog.logger = object : LKLog.Logger {
+            override fun log(priority: LoggingLevel, t: Throwable?, message: String) {
+                logged += priority to message
+            }
+        }
+        LKLog.loggingLevel = LoggingLevel.VERBOSE
+        try {
+            val mixer = object : MixerAudioBufferCallback() {
+                override fun onBufferRequest(originalBuffer: ByteBuffer, audioFormat: Int, channelCount: Int, sampleRate: Int, bytesRead: Int, captureTimeNs: Long) =
+                    BufferResponse(ByteBuffer.allocate(bytesRead))
+            }
+            repeat(100) { mixer.onBuffer(ByteBuffer.allocate(4), 77, 1, 1, 4, 0) }
+        } finally {
+            LKLog.logger = logger
+            LKLog.loggingLevel = level
+        }
+        assertEquals(List(100) { LoggingLevel.WARN to "Unsupported audio format: 77" }, logged)
+    }
 
     @Test
     fun mixesByte() {

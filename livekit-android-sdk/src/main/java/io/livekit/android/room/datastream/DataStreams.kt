@@ -30,7 +30,10 @@ import io.livekit.android.room.datastream.outgoing.DataChunker
 import io.livekit.android.room.datastream.outgoing.StreamDestination
 import io.livekit.android.room.datastream.outgoing.TextStreamSender
 import io.livekit.android.room.participant.Participant
+import io.livekit.android.telemetry.Telemetry
 import io.livekit.android.util.LKLog
+import io.livekit.android.util.LoggingLevel
+import io.livekit.android.util.Repeats
 import io.livekit.android.util.UniffiNativeLibrary
 import io.livekit.android.util.rethrowIfCancellationSignal
 import kotlinx.coroutines.CancellationException
@@ -38,6 +41,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
@@ -152,9 +156,16 @@ internal constructor(
     private val textStreamHandlers = Collections.synchronizedMap(mutableMapOf<String, TextStreamHandler>())
     private val byteStreamHandlers = Collections.synchronizedMap(mutableMapOf<String, ByteStreamHandler>())
 
+    /** Once per stream, so per transcription segment for an app without that handler: bounded. */
+    private val unhandledTextStreams = Repeats()
+    private val unhandledByteStreams = Repeats()
+
     private val ffiLock = Any()
     private var outgoing: FfiOutgoingDataStreamManager? = null
     private var incoming: FfiIncomingDataStreamManager? = null
+
+    // Guarded by ffiLock. A handler can outlive the incoming manager that delivered it.
+    private var incomingGeneration = 0L
 
     /**
      * Set by [close], guarded by [ffiLock]. Ending a session leaves [incoming] null so the
@@ -183,7 +194,7 @@ internal constructor(
             incoming?.let { return it }
             return buildFfiManager {
                 FfiIncomingDataStreamManager(
-                    delegate = IncomingDelegate(),
+                    delegate = IncomingDelegate(incomingGeneration),
                     maxPayloadByteLength = maxPayloadByteLength()?.toULong(),
                 )
             }?.also { incoming = it }
@@ -309,7 +320,7 @@ internal constructor(
                 block(manager)
             } catch (e: Exception) {
                 e.rethrowIfCancellationSignal()
-                LKLog.w(e) { "Failed to $action." }
+                LKLog.w(e, telemetryMessage = "A data stream operation failed") { "Failed to $action." }
             }
             return true
         }
@@ -329,6 +340,7 @@ internal constructor(
         // manager cannot call it after this destroys it. See [withIncomingManager].
         synchronized(ffiLock) {
             val old = incoming ?: return
+            incomingGeneration++
             incoming = null
             try {
                 old.abortAllStreams()
@@ -482,7 +494,8 @@ internal constructor(
                 throw e
             } catch (e: Exception) {
                 LKLog.w(e) { "Failed to send data stream packets." }
-                throw FfiPacketDeliveryException.Failed(e.message ?: "Unable to deliver data stream packets.")
+                // The core logs this reason: the type only, never the exception's (app or network) text.
+                throw FfiPacketDeliveryException.Failed("Unable to deliver data stream packets: ${e.javaClass.simpleName}")
             }
         }
     }
@@ -498,7 +511,7 @@ internal constructor(
      * piling up in the core until the payload cap (5 GB by default) ends it. The Rust SDK gets this
      * from ownership; here the FFI handle outlives the Kotlin object unless `destroy` is called.
      */
-    private inner class IncomingDelegate : FfiIncomingDelegate {
+    private inner class IncomingDelegate(private val generation: Long) : FfiIncomingDelegate {
         override fun onTextStreamOpened(reader: FfiTextStreamReader, identity: String) {
             val ffiInfo = reader.info()
             // The core stamps the info with the encryption the stream's header arrived under, as
@@ -507,14 +520,14 @@ internal constructor(
             val info = ffiInfo.toSdk(ffiInfo.encryptionType.toSdk())
             val handler = textStreamHandlers[info.topic]
             if (handler == null) {
-                LKLog.w {
+                unhandledTextStreams.log(LoggingLevel.WARN, "Received a text stream with no handler for its topic", engine.telemetryScope) {
                     "Received text stream for topic \"${info.topic}\", but no handler was found. Ignoring. " +
                         "(stream ${info.id} from $identity)"
                 }
                 reader.destroy()
                 return
             }
-            deliver {
+            deliver(generation) {
                 handler.invoke(
                     TextStreamReceiver(info, pumpText(reader)),
                     Participant.Identity(identity),
@@ -527,14 +540,14 @@ internal constructor(
             val info = ffiInfo.toSdk(ffiInfo.encryptionType.toSdk())
             val handler = byteStreamHandlers[info.topic]
             if (handler == null) {
-                LKLog.w {
+                unhandledByteStreams.log(LoggingLevel.WARN, "Received a byte stream with no handler for its topic", engine.telemetryScope) {
                     "Received byte stream for topic \"${info.topic}\", but no handler was found. Ignoring. " +
                         "(stream ${info.id} from $identity)"
                 }
                 reader.destroy()
                 return
             }
-            deliver {
+            deliver(generation) {
                 handler.invoke(
                     ByteStreamReceiver(info, pumpBytes(reader)),
                     Participant.Identity(identity),
@@ -579,12 +592,18 @@ internal constructor(
      * Handlers are app code and are not required to return promptly, so running them inline would
      * let one of them stall the core's runtime thread and with it every other incoming stream.
      */
-    private fun deliver(block: () -> Unit) {
-        coroutineScope.launch {
+    private fun deliver(generation: Long, block: () -> Unit) {
+        coroutineScope.launch(Telemetry.currentScope.asContextElement(engine.telemetryScope)) {
             try {
                 block()
             } catch (e: Exception) {
-                LKLog.e(e) { "Unhandled exception when invoking stream handler!" }
+                // The handler and its exception are the app's: telemetry gets a fixed message.
+                LKLog.appLog(LoggingLevel.ERROR, e) { "Unhandled exception when invoking stream handler!" }
+                synchronized(ffiLock) {
+                    if (!closed && incomingGeneration == generation) {
+                        Telemetry.log(LoggingLevel.ERROR, null, "Stream handler failed", engine.telemetryScope, parent = null)
+                    }
+                }
             }
         }
     }
