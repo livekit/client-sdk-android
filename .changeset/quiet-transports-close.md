@@ -2,4 +2,4 @@
 "client-sdk-android": patch
 ---
 
-Fix a native crash in `nativeAddIceCandidate` when a peer connection transport is closed while a remote description is being applied
+Fix a native crash that could happen when disconnecting from a room, or during a full reconnect, while the connection was still being set up or renegotiated.
