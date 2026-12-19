@@ -95,12 +95,23 @@ class MockPeerConnection(
         }
     }
 
+    /**
+     * When set, [setRemoteDescription] applies the description right away but holds its callback
+     * until [completeHeldRemoteDescriptions], as when libwebrtc has applied a description but the
+     * callback has not reached the SDK yet.
+     */
     var holdRemoteDescriptionCallbacks = false
     private val heldRemoteDescriptionCallbacks = mutableListOf<SdpObserver>()
 
+    /**
+     * How many [setRemoteDescription] callbacks are held.
+     */
     val heldRemoteDescriptionCount: Int
         get() = synchronized(heldRemoteDescriptionCallbacks) { heldRemoteDescriptionCallbacks.size }
 
+    /**
+     * Reports success to every held [setRemoteDescription] callback, even after [dispose].
+     */
     fun completeHeldRemoteDescriptions() {
         val held = synchronized(heldRemoteDescriptionCallbacks) {
             heldRemoteDescriptionCallbacks.toList().also { heldRemoteDescriptionCallbacks.clear() }
@@ -108,6 +119,9 @@ class MockPeerConnection(
         held.forEach { it.onSetSuccess() }
     }
 
+    /**
+     * How many candidates [addIceCandidate] received after [dispose].
+     */
     @Volatile
     var iceCandidatesAddedAfterDispose = 0
 
@@ -159,6 +173,9 @@ class MockPeerConnection(
      */
     var offerDescription: String = "local_offer"
 
+    /**
+     * How many offers [createOffer] created after [dispose].
+     */
     @Volatile
     var offersCreatedAfterDispose = 0
 
