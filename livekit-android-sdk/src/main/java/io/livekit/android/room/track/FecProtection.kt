@@ -17,12 +17,17 @@
 package io.livekit.android.room.track
 
 import livekit.LivekitRtc
+import livekit.org.webrtc.RtpParameters
 
 /**
- * Proactive FlexFEC protection the server adds to a subscribed video track.
+ * Proactive FlexFEC protection for a video track.
  *
- * The server sends repair packets alongside the track's media, so the receiver can recover lost
- * packets without waiting for a retransmission.
+ * Repair packets are sent alongside the track's media, so the receiver can recover lost packets
+ * without waiting for a retransmission. The same setting controls both legs:
+ * - Subscribing: the protection the server adds towards this client, see
+ *   [RemoteTrackPublication.setFecProtection].
+ * - Publishing: the protection this client adds towards the server, see
+ *   [io.livekit.android.room.participant.BaseVideoTrackPublishOptions.fecProtection].
  *
  * @see RemoteTrackPublication.setFecProtection
  */
@@ -63,6 +68,15 @@ sealed class FecProtection {
         }
         return builder.build()
     }
+
+    internal fun toRtpFecProtection(): RtpParameters.FecProtection {
+        return when (this) {
+            Disabled -> RtpParameters.FecProtection(RtpParameters.FecProtectionMode.DISABLED, 0.0)
+            Adaptive -> RtpParameters.FecProtection(RtpParameters.FecProtectionMode.ADAPTIVE, 0.0)
+            is Fixed -> RtpParameters.FecProtection(RtpParameters.FecProtectionMode.FIXED, level.protectionFactor)
+            is Minimum -> RtpParameters.FecProtection(RtpParameters.FecProtectionMode.MINIMUM, level.protectionFactor)
+        }
+    }
 }
 
 /**
@@ -81,6 +95,14 @@ enum class FecProtectionLevel {
     /** Approximately 35% repair packet overhead. */
     HIGH,
     ;
+
+    /** Repair packets per media packet, matching the levels the server uses for subscribers. */
+    internal val protectionFactor: Double
+        get() = when (this) {
+            LOW -> 0.15
+            MEDIUM -> 0.25
+            HIGH -> 0.35
+        }
 
     internal fun toProto(): LivekitRtc.FECProtectionLevel {
         return when (this) {

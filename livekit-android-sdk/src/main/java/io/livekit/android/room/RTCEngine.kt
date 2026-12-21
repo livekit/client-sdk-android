@@ -24,6 +24,7 @@ import com.google.protobuf.InvalidProtocolBufferException
 import com.vdurmont.semver4j.Semver
 import io.livekit.android.ConnectOptions
 import io.livekit.android.RoomOptions
+import io.livekit.android.dagger.CapabilitiesGetter
 import io.livekit.android.dagger.InjectionNames
 import io.livekit.android.e2ee.DataPacketCryptorManager
 import io.livekit.android.e2ee.E2EEManager
@@ -59,6 +60,7 @@ import io.livekit.android.webrtc.DataPacketBuffer
 import io.livekit.android.webrtc.DataPacketItem
 import io.livekit.android.webrtc.RTCStatsGetter
 import io.livekit.android.webrtc.copy
+import io.livekit.android.webrtc.excludeFlexFecFromReceiver
 import io.livekit.android.webrtc.isConnected
 import io.livekit.android.webrtc.isDisconnected
 import io.livekit.android.webrtc.peerconnection.RTCThreadToken
@@ -115,6 +117,7 @@ import kotlin.time.Duration.Companion.seconds
  */
 @Singleton
 class RTCEngine
+@Suppress("LongParameterList") // Dagger injects each dependency separately.
 @Inject
 internal constructor(
     val client: SignalClient,
@@ -125,6 +128,8 @@ internal constructor(
     private val dataPacketCryptorFactory: DataPacketCryptorManager.Factory,
     private val outgoingDataTrackManager: OutgoingDataTrackManager,
     private val incomingDataTrackManager: IncomingDataTrackManager,
+    @Named(InjectionNames.RECEIVER)
+    private val receiverCapabilitiesGetter: CapabilitiesGetter,
 ) : SignalClient.Listener {
     internal var listener: Listener? = null
 
@@ -387,7 +392,7 @@ internal constructor(
 
         isSubscriberPrimary = !effectiveOptions.singlePeerConnection && joinResponse.subscriberPrimary
 
-        configure(joinResponse, effectiveOptions)
+        configure(joinResponse, effectiveOptions, roomOptions.flexFec)
         // The publisher created above needs the attempt's start time before its first offer, in
         // case video is published before the primary transport connects.
         transport?.publisher?.setConnectStartedAt(startedAtMs)
@@ -404,7 +409,15 @@ internal constructor(
         return@coroutineScope joinResponse
     }
 
-    private suspend fun configure(joinResponse: JoinResponse, connectOptions: ConnectOptions) {
+    /** Without FlexFEC for the room, video receivers do not negotiate flexfec-03. */
+    private fun videoReceiverConfiguration(flexFec: Boolean): ((RtpTransceiver) -> Unit)? =
+        if (flexFec) {
+            null
+        } else {
+            { transceiver -> transceiver.excludeFlexFecFromReceiver(receiverCapabilitiesGetter) }
+        }
+
+    private suspend fun configure(joinResponse: JoinResponse, connectOptions: ConnectOptions, flexFec: Boolean) {
         launchBlockingOnRTCThread(rtcThreadToken) {
             configurationLock.withCheckLock(
                 {
@@ -469,10 +482,13 @@ internal constructor(
                     publisherObserver.connectionChangeListener = connectionStateListener
                 }
 
+                val configureVideoReceiver = videoReceiverConfiguration(flexFec)
+
                 if (connectOptions.singlePeerConnection) {
                     transport = SinglePeerConnectionTransport(
                         publisher,
                         publisherObserver,
+                        configureVideoReceiver,
                     )
                 } else {
                     val subscriber = runCatching { pctFactory.create(rtcConfig, subscriberObserver, null) }
@@ -486,6 +502,7 @@ internal constructor(
                         subscriberObserver,
                         joinResponse.subscriberPrimary,
                         joinResponse.fastPublish,
+                        configureVideoReceiver,
                     )
                 }
 

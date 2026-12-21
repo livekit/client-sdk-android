@@ -132,6 +132,14 @@ object TestRTCModule {
     }
 
     @Provides
+    @Named(InjectionNames.RECEIVER)
+    fun receiverCapabilitiesGetter(peerConnectionFactory: PeerConnectionFactory): CapabilitiesGetter {
+        return { mediaType: MediaStreamTrack.MediaType ->
+            peerConnectionFactory.getRtpReceiverCapabilities(mediaType)
+        }
+    }
+
+    @Provides
     @Named(InjectionNames.OPTIONS_VIDEO_HW_ACCEL)
     fun videoHwAccel() = true
 
