@@ -626,6 +626,28 @@ internal constructor(
         }
     }
 
+    /**
+     * Unregisters the observer registered directly on a subscriber data channel opened by the
+     * server, then closes and disposes the channel. Without this, the observer stays registered
+     * natively and keeps the engine (and its Room) alive after release.
+     */
+    private fun disposeSubscriberDataChannel(dataChannel: DataChannel?) {
+        if (dataChannel == null) {
+            return
+        }
+        try {
+            dataChannel.unregisterObserver()
+            dataChannel.close()
+            dataChannel.dispose()
+        } catch (e: IllegalStateException) {
+            // The channel was already disposed with its peer connection.
+            LKLog.v(e) { "Subscriber data channel already disposed." }
+        } catch (e: IllegalArgumentException) {
+            // Native handle no longer valid.
+            LKLog.v(e) { "Subscriber data channel already disposed." }
+        }
+    }
+
     private fun closeResources(reason: String) {
         executeBlockingOnRTCThread(rtcThreadToken) {
             runBlocking {
@@ -637,10 +659,13 @@ internal constructor(
                     closeEarlyPublisher()
                     reliableDataChannelSubManager?.dispose()
                     reliableDataChannelSubManager = null
+                    disposeSubscriberDataChannel(reliableDataChannelSub)
                     reliableDataChannelSub = null
                     lossyDataChannelSubManager?.dispose()
                     lossyDataChannelSubManager = null
+                    disposeSubscriberDataChannel(lossyDataChannelSub)
                     lossyDataChannelSub = null
+                    disposeSubscriberDataChannel(dataTrackDataChannelSub)
                     dataTrackDataChannelSub = null
                     isSubscriberPrimary = false
                 }
