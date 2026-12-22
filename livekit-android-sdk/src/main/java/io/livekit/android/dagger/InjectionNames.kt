@@ -43,6 +43,8 @@ object InjectionNames {
 
     const val SENDER = "sender"
 
+    const val RECEIVER = "receiver"
+
     const val OPTIONS_VIDEO_HW_ACCEL = "options_video_hw_accel"
 
     const val LIB_WEBRTC_INITIALIZATION = "lib_webrtc_initialization"

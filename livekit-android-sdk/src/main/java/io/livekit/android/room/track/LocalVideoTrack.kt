@@ -406,6 +406,29 @@ constructor(
         setPublishingLayersForSender(sender, qualities)
     }
 
+    /**
+     * Applies [protection] to every sender of this track, the backup codec's included.
+     */
+    internal fun setFecProtection(protection: FecProtection) {
+        if (isDisposed) {
+            return
+        }
+        val rtpProtection = protection.toRtpFecProtection()
+        executeBlockingOnRTCThread(rtcThreadToken) {
+            val senders = listOfNotNull(sender) +
+                simulcastCodecs.values.mapNotNull { it.transceiver?.sender ?: it.sender }
+            for (sender in senders) {
+                try {
+                    val parameters = sender.parameters ?: continue
+                    parameters.fecProtection = rtpProtection
+                    sender.parameters = parameters
+                } catch (e: Exception) {
+                    LKLog.w(e) { "Exception caught while setting FEC protection." }
+                }
+            }
+        }
+    }
+
     private fun setPublishingLayersForSender(
         sender: RtpSender,
         qualities: List<LivekitRtc.SubscribedQuality>,

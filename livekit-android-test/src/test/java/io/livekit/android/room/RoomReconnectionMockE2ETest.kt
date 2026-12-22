@@ -17,12 +17,21 @@
 package io.livekit.android.room
 
 import io.livekit.android.room.track.DataPublishReliability
+import io.livekit.android.room.track.FecProtection
+import io.livekit.android.room.track.FecProtectionLevel
+import io.livekit.android.room.track.LocalTrackPublication
+import io.livekit.android.room.track.LocalVideoTrack
+import io.livekit.android.room.track.LocalVideoTrackOptions
 import io.livekit.android.room.track.RemoteTrackPublication
 import io.livekit.android.room.track.Track
+import io.livekit.android.room.track.VideoCaptureParameter
 import io.livekit.android.test.MockE2ETest
 import io.livekit.android.test.mock.MockDataChannel
+import io.livekit.android.test.mock.MockEglBase
 import io.livekit.android.test.mock.MockMediaStream
+import io.livekit.android.test.mock.MockRTCThreadToken
 import io.livekit.android.test.mock.MockRtpReceiver
+import io.livekit.android.test.mock.MockVideoCapturer
 import io.livekit.android.test.mock.MockVideoStreamTrack
 import io.livekit.android.test.mock.SignalRequestHandler
 import io.livekit.android.test.mock.TestData
@@ -31,13 +40,18 @@ import io.livekit.android.test.mock.room.track.createMockLocalAudioTrack
 import io.livekit.android.test.util.toPBByteString
 import io.livekit.android.util.toOkioByteString
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import livekit.LivekitRtc
+import livekit.org.webrtc.MediaStreamTrack
 import livekit.org.webrtc.PeerConnection
+import livekit.org.webrtc.RtpParameters
+import livekit.org.webrtc.VideoSource
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.mockito.Mockito.mock
 import org.robolectric.ParameterizedRobolectricTestRunner
 
 /**
@@ -310,4 +324,114 @@ class RoomReconnectionMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(s
         println(sentRequests)
         assertTrue(sentAddTrack)
     }
+
+    @Test
+    fun fullReconnectRepublishesWithSwitchedFecProtection() = runTest {
+        room.setReconnectionType(ReconnectType.FORCE_FULL_RECONNECT)
+        room.videoTrackPublishDefaults = room.videoTrackPublishDefaults.copy(simulcast = false)
+        connect()
+
+        room.localParticipant.publishVideoTrack(track = createLocalVideoTrack())
+        val publication = room.localParticipant.videoTrackPublications.first().first as LocalTrackPublication
+        publication.setFecProtection(FecProtection.Minimum(FecProtectionLevel.MEDIUM))
+
+        disconnectPeerConnection()
+        // Wait so that the reconnect job properly starts first.
+        testScheduler.advanceTimeBy(1000)
+        reconnectWebsocket()
+        connectPeerConnection()
+        testScheduler.advanceUntilIdle()
+
+        val transceiver = getPublisherPeerConnection().transceivers
+            .last { it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO }
+        val fecProtection = requireNotNull(transceiver.sender.parameters.fecProtection)
+        assertEquals(RtpParameters.FecProtectionMode.MINIMUM, fecProtection.mode)
+        assertEquals(0.25, fecProtection.protectionFactor, 0.0)
+    }
+
+    private fun TestScope.fullReconnect() {
+        disconnectPeerConnection()
+        // Wait so that the reconnect job properly starts first.
+        testScheduler.advanceTimeBy(1000)
+        reconnectWebsocket()
+        connectPeerConnection()
+        testScheduler.advanceUntilIdle()
+    }
+
+    private fun publishedVideoFecMode(): RtpParameters.FecProtectionMode {
+        val transceiver = getPublisherPeerConnection().transceivers
+            .last { it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO }
+        return requireNotNull(transceiver.sender.parameters.fecProtection?.mode)
+    }
+
+    @Test
+    fun retainedPublicationSetsFecProtectionOnReplacement() = runTest {
+        room.setReconnectionType(ReconnectType.FORCE_FULL_RECONNECT)
+        room.videoTrackPublishDefaults = room.videoTrackPublishDefaults.copy(simulcast = false)
+        connect()
+
+        room.localParticipant.publishVideoTrack(track = createLocalVideoTrack())
+        val retained = room.localParticipant.videoTrackPublications.first().first as LocalTrackPublication
+
+        fullReconnect()
+
+        val replacement = room.localParticipant.videoTrackPublications.first().first as LocalTrackPublication
+        assertTrue(replacement !== retained)
+
+        retained.setFecProtection(FecProtection.Disabled)
+
+        assertEquals(FecProtection.Disabled, replacement.fecProtection)
+        assertEquals(FecProtection.Disabled, retained.fecProtection)
+        assertEquals(RtpParameters.FecProtectionMode.DISABLED, publishedVideoFecMode())
+
+        fullReconnect()
+
+        val republished = room.localParticipant.videoTrackPublications.first().first as LocalTrackPublication
+        assertEquals(FecProtection.Disabled, republished.fecProtection)
+        assertEquals(RtpParameters.FecProtectionMode.DISABLED, publishedVideoFecMode())
+    }
+
+    @Test
+    fun fecProtectionSetWhilePendingRepublishIsRepublished() = runTest {
+        room.setReconnectionType(ReconnectType.FORCE_FULL_RECONNECT)
+        room.videoTrackPublishDefaults = room.videoTrackPublishDefaults.copy(simulcast = false)
+        connect()
+
+        room.localParticipant.publishVideoTrack(track = createLocalVideoTrack())
+        val publication = room.localParticipant.videoTrackPublications.first().first as LocalTrackPublication
+
+        disconnectPeerConnection()
+        // Wait so that the reconnect job properly starts first.
+        testScheduler.advanceTimeBy(1000)
+        assertTrue(room.localParticipant.videoTrackPublications.isEmpty())
+
+        publication.setFecProtection(FecProtection.Fixed(FecProtectionLevel.HIGH))
+
+        reconnectWebsocket()
+        connectPeerConnection()
+        testScheduler.advanceUntilIdle()
+
+        val republished = room.localParticipant.videoTrackPublications.first().first as LocalTrackPublication
+        assertEquals(FecProtection.Fixed(FecProtectionLevel.HIGH), republished.fecProtection)
+        assertEquals(RtpParameters.FecProtectionMode.FIXED, publishedVideoFecMode())
+    }
+
+    private fun createLocalVideoTrack() = LocalVideoTrack(
+        capturer = MockVideoCapturer(),
+        source = mock(VideoSource::class.java),
+        name = "",
+        options = LocalVideoTrackOptions(
+            isScreencast = false,
+            deviceId = null,
+            position = null,
+            captureParams = VideoCaptureParameter(width = 1280, height = 720, maxFps = 30),
+        ),
+        rtcTrack = MockVideoStreamTrack(),
+        peerConnectionFactory = component.peerConnectionFactory(),
+        context = context,
+        eglBase = MockEglBase(),
+        defaultsManager = DefaultsManager(),
+        trackFactory = mock(LocalVideoTrack.Factory::class.java),
+        rtcThreadToken = MockRTCThreadToken(),
+    )
 }
