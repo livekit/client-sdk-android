@@ -78,6 +78,7 @@ import io.livekit.android.room.rpc.RPC_RESPONSE_DATA_STREAM_TOPIC
 import io.livekit.android.room.rpc.RpcClientManager
 import io.livekit.android.room.rpc.RpcManager
 import io.livekit.android.room.rpc.RpcServerManager
+import io.livekit.android.room.track.FecProtection
 import io.livekit.android.room.track.LocalAudioTrack
 import io.livekit.android.room.track.LocalAudioTrackOptions
 import io.livekit.android.room.track.LocalTrackPublication
@@ -127,6 +128,7 @@ import livekit.org.webrtc.SurfaceViewRenderer
 import livekit.org.webrtc.audio.AudioDeviceModule
 import java.net.URI
 import java.util.Date
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Named
 import kotlin.time.Duration
 
@@ -350,6 +352,28 @@ constructor(
      * keyProvider.setSharedKey("my-shared-key")
      * room.e2eeOptions = E2EEOptions(keyProvider = keyProvider)
      * ```
+     *
+     * Example — shared-key encryption with key-index rotation:
+     * ```
+     * val keyProvider = BaseKeyProvider()
+     * keyProvider.setSharedKey("my-secret", keyIndex = 0)
+     * room.e2eeOptions = E2EEOptions(keyProvider = keyProvider)
+     * room.connect(url, token)
+     *
+     * // Later, after distributing the next key out-of-band. Installing it
+     * // switches local encryption to index 1, including tracks already published:
+     * keyProvider.setSharedKey("next-secret", keyIndex = 1)
+     *
+     * // Switch back to a key that is already installed:
+     * keyProvider.setSharedKeyIndex(0)
+     * ```
+     * In per-participant mode, `keyProvider.setKey(key, localIdentity, index)` and
+     * `keyProvider.setKeyIndex(localIdentity, index)` do the same for the local
+     * participant's own tracks; keys installed for remote participants never change
+     * what the local participant sends with.
+     *
+     * Custom providers can implement [io.livekit.android.e2ee.KeyIndexObservable]
+     * to opt into the same live re-stamping.
      */
     var e2eeOptions: E2EEOptions? = null
 
@@ -357,6 +381,38 @@ constructor(
      * Room-wide data stream settings. Must be set up prior to [connect].
      */
     var dataStreamOptions: DataStreamOptions = DataStreamOptions()
+
+    /**
+     * Negotiate FlexFEC forward error correction for video in this room. Defaults to true.
+     * Must be set prior to [connect]; changes take effect on the next [connect].
+     *
+     * When enabled, published video tracks without simulcast send repair packets as set by
+     * [io.livekit.android.room.participant.BaseVideoTrackPublishOptions.fecProtection], which
+     * defaults to [FecProtection.Adaptive], and every subscribed video track requests adaptive
+     * repairs from the server until changed with [RemoteTrackPublication.setFecProtection].
+     * Either can be changed per track at any time, see also [LocalTrackPublication.setFecProtection].
+     *
+     * When disabled, `flexfec-03` is not negotiated in either direction and per-track FEC
+     * protection is ignored.
+     *
+     * Sending FlexFEC also requires the process-wide [io.livekit.android.LiveKit.enableFlexFec],
+     * which is enabled by default.
+     */
+    var flexFec: Boolean = true
+
+    /**
+     * The room's FlexFEC switch for the current session, taken from [flexFec] on [connect].
+     */
+    @Volatile
+    private var sessionFlexFec: Boolean = true
+
+    /**
+     * FEC protection requested for remote video tracks before a full reconnect, keyed by track
+     * SID. The server forgets subscription settings with the old session, so each entry is
+     * restored when the same track is published again. Kept across retried full reconnects, and
+     * cleared on connect and disconnect.
+     */
+    private val fecProtectionsToRestore = ConcurrentHashMap<String, FecProtection>()
 
     /**
      * Default options to use when creating an audio track.
@@ -452,6 +508,7 @@ constructor(
             screenShareTrackCaptureDefaults = screenShareTrackCaptureDefaults,
             screenShareTrackPublishDefaults = screenShareTrackPublishDefaults,
             dataStreamOptions = dataStreamOptions,
+            flexFec = flexFec,
         )
 
     /**
@@ -459,6 +516,11 @@ constructor(
      * to speed up the connection attempt. This function will
      * - perform DNS resolution and pre-warm the DNS cache
      * - establish TLS connection and cache TLS keys
+     *
+     * The next [connect] to the same server can reuse that connection for its signal
+     * WebSocket, and then skips the TCP and TLS handshakes. Reuse is best effort: it needs the
+     * warmed connection to still be in the shared connection pool. OkHttp's default idle timeout
+     * is five minutes, and a server close, pool eviction or custom pool settings can shorten it.
      *
      * With LiveKit Cloud, it will also determine the best edge data center for
      * the current client to connect to if a token is provided.
@@ -481,11 +543,11 @@ constructor(
                 // to avoid overriding regionUrl after a new connection attempt had started
                 if (regionUrl != null && state == State.DISCONNECTED) {
                     this.regionUrl = regionUrl
-                    connectionWarmer.fetch(regionUrl)
+                    connectionWarmer.fetch(regionUrl).close()
                     LKLog.d { "prepared connection to $regionUrl" }
                 }
             } else {
-                connectionWarmer.fetch(url)
+                connectionWarmer.fetch(url).close()
             }
         } catch (e: Exception) {
             e.rethrowIfCancellationSignal()
@@ -525,9 +587,12 @@ constructor(
             coroutineScope = CoroutineScope(defaultDispatcher + SupervisorJob())
 
             roomOptions = getCurrentRoomOptions()
+            sessionFlexFec = roomOptions.flexFec
+            fecProtectionsToRestore.clear()
 
             // Setup local participant.
             localParticipant.reinitialize(options)
+            localParticipant.flexFec = roomOptions.flexFec
             setupLocalParticipantEventHandling()
             setupIncomingDataTrackEventHandling()
 
@@ -704,6 +769,7 @@ constructor(
         dynacast = options.dynacast
         e2eeOptions = options.e2eeOptions
         dataStreamOptions = options.dataStreamOptions
+        flexFec = options.flexFec
     }
 
     /**
@@ -1148,6 +1214,7 @@ constructor(
         name = null
         isRecording = false
         sidToIdentity.clear()
+        fecProtectionsToRestore.clear()
         incomingDataStreamManager.clearOpenStreams()
         frameMetadataManager.cleanup()
     }
@@ -1575,6 +1642,16 @@ constructor(
      */
     override fun onFullReconnecting() {
         localParticipant.prepareForFullReconnect()
+        // Remember the requested FEC protection, so it can be restored on the new session. Not
+        // cleared here: a failed attempt has already torn down the publications, so the entries
+        // saved by an earlier attempt are the only copy until the track comes back.
+        for (participant in remoteParticipants.values) {
+            for (publication in participant.trackPublications.values) {
+                val remotePublication = publication as? RemoteTrackPublication ?: continue
+                val protection = remotePublication.requestedFecProtection ?: continue
+                fecProtectionsToRestore[remotePublication.sid] = protection
+            }
+        }
         remoteParticipants.values.forEach { it.detachDataTracks() }
         remoteParticipants.keys.toMutableSet() // copy keys to avoid concurrent modifications.
             .forEach { identity -> handleParticipantDisconnect(identity) }
@@ -1640,6 +1717,19 @@ constructor(
     /** @suppress */
     override fun onTrackUnmuted(publication: TrackPublication, participant: Participant) {
         eventBus.postEvent(RoomEvent.TrackUnmuted(this, publication, participant), coroutineScope)
+    }
+
+    /**
+     * @suppress
+     */
+    override fun onTrackPublished(publication: RemoteTrackPublication, participant: RemoteParticipant) {
+        // Set before the subscription has a track, so it is sent once it does: the protection
+        // requested before a full reconnect, else adaptive.
+        val restored = fecProtectionsToRestore.remove(publication.sid)
+        publication.flexFecEnabled = sessionFlexFec
+        if (sessionFlexFec && publication.kind == Track.Kind.VIDEO) {
+            publication.setFecProtection(restored ?: FecProtection.Adaptive)
+        }
     }
 
     /**

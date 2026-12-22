@@ -235,6 +235,33 @@ class DualPeerConnectionTransportTest {
     }
 
     @Test
+    fun answerServerOfferConfiguresReceivingVideoBeforeAnswering() = runTest {
+        val recvOnly = RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY)
+        val video = subscriberPc.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO, recvOnly)
+        subscriberPc.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO, recvOnly)
+        val configured = mutableListOf<RtpTransceiver>()
+        var answeredBeforeConfigured = false
+        val transport = DualPeerConnectionTransport(
+            publisher = publisher,
+            subscriber = subscriber,
+            publisherState = publisherState,
+            subscriberState = subscriberState,
+            subscriberPrimary = true,
+            fastPublish = false,
+            configureVideoReceiver = { transceiver ->
+                answeredBeforeConfigured = subscriberPc.localDesc != null
+                configured.add(transceiver)
+            },
+        )
+
+        val result = transport.answerServerOffer(SessionDescription(SessionDescription.Type.OFFER, "remote_offer"), 7)
+
+        assertTrue("$result", result is Either.Left)
+        assertEquals(listOf(video), configured)
+        assertFalse(answeredBeforeConfigured)
+    }
+
+    @Test
     fun answerAcceptsOnlyOfferedNackByMidWithReorderedSectionsAndDifferentPayloads() = runTest {
         val offer = audioSdp("0", 111, "a=rtcp-fb:111 nack\r\n") + audioSection("1", 112)
         val original = stubAudioAnswer(audioSdp("1", 109) + audioSection("0", 110))

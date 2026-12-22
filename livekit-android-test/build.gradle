@@ -133,6 +133,7 @@ dependencies {
     // JVM test runs need the plain jar, which bundles libjnidispatch for desktop platforms.
     testImplementation libs.jna.desktop
     testImplementation libs.okhttp.mockwebserver
+    testImplementation libs.okhttp.tls
     testImplementation "org.jetbrains.kotlin:kotlin-reflect:$kotlin_version"
     kaptTest libs.dagger.compiler
 

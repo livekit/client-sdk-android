@@ -154,10 +154,24 @@ in tests.
 Fix memory usage growing steadily for as long as a room stays connected.
 ```
 
-- Use `patch` for fixes and `minor` for new APIs.
-- Write it for app developers: one or two plain sentences about what they will notice. Leave out
-  internal details such as class names, root causes and implementation; those belong in the commit
-  message or PR.
+- Use `patch` for fixes and `minor` for new APIs or behavior changes that could affect an app on
+  upgrade.
+- Write it for app developers: one or two plain sentences about what they will notice. Name the
+  public APIs they call, but leave out internal details such as internal class names, root causes
+  and implementation; those belong in the commit message or PR.
+- If an app might have to change something when upgrading, say who is affected and what to do. Use
+  a short bullet list if there is more than one such change.
+- Leave out edge cases that apps are unlikely to hit.
+
+For example, instead of:
+
+> Frame cryptors were stamped with a key index once, at sender creation. `E2EEManager` now observes
+> the key provider and re-stamps them on the RTC thread.
+
+write:
+
+> Fix E2EE key rotation for tracks that are already published. They now switch to the new key
+> instead of staying on the old one.
 
 <skills_system priority="1">
 

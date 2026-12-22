@@ -27,6 +27,7 @@ import io.livekit.android.room.util.SignalUrlBuilder
 import io.livekit.android.test.MockE2ETest
 import io.livekit.android.test.events.EventCollector
 import io.livekit.android.test.mock.MockAudioStreamTrack
+import io.livekit.android.test.mock.MockDataChannel
 import io.livekit.android.test.mock.MockEglBase
 import io.livekit.android.test.mock.MockMediaStream
 import io.livekit.android.test.mock.MockRTCThreadToken
@@ -36,12 +37,14 @@ import io.livekit.android.test.mock.TestData
 import io.livekit.android.test.mock.createMediaStreamId
 import io.livekit.android.test.util.toPBByteString
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import livekit.LivekitModels
 import livekit.LivekitRtc
+import livekit.org.webrtc.DataChannel
 import livekit.org.webrtc.MediaStreamTrack
 import livekit.org.webrtc.PeerConnection
 import livekit.org.webrtc.RtpTransceiver
@@ -54,7 +57,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.mockito.Mockito.mock
+import org.mockito.Mockito.never
 import org.mockito.Mockito.verify
+import org.mockito.kotlin.any
+import org.mockito.kotlin.argThat
 import org.mockito.kotlin.whenever
 import org.robolectric.RobolectricTestRunner
 
@@ -209,6 +215,33 @@ class SinglePeerConnectionMockE2ETest : MockE2ETest() {
         assertTrue(transceivers.all { it.direction == RtpTransceiver.RtpTransceiverDirection.RECV_ONLY })
         assertEquals(1, transceivers.count { it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO })
         assertEquals(2, transceivers.count { it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO })
+    }
+
+    @Test
+    fun receivingVideoSectionsKeepFlexFecByDefault() = runTest {
+        connectSinglePeerConnection()
+
+        requireMediaSections(audios = 0, videos = 1)
+
+        val transceiver = publisherPeerConnection().transceivers.single()
+        verify(transceiver, never()).setCodecPreferences(any())
+    }
+
+    @Test
+    fun receivingVideoSectionsExcludeFlexFecWhenRoomDisablesIt() = runTest {
+        room.flexFec = false
+        connectSinglePeerConnection()
+
+        requireMediaSections(audios = 1, videos = 2)
+
+        val transceivers = publisherPeerConnection().transceivers
+        transceivers.filter { it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO }.forEach { transceiver ->
+            verify(transceiver).setCodecPreferences(
+                argThat { codecs -> codecs.isNotEmpty() && codecs.none { it.name.lowercase() == "flexfec-03" } },
+            )
+        }
+        val audio = transceivers.single { it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO }
+        verify(audio, never()).setCodecPreferences(any())
     }
 
     @Test
@@ -389,6 +422,23 @@ class SinglePeerConnectionMockE2ETest : MockE2ETest() {
 
         assertEquals(offersBefore + 1, sentOffers().size)
         assertTrue(publisherPeerConnection().transceivers.isEmpty())
+    }
+
+    @Test
+    fun publishDataWaitsForTheDataChannelToOpen() = runTest {
+        connectSinglePeerConnection()
+        val channel = publisherPeerConnection().dataChannels[RTCEngine.RELIABLE_DATA_CHANNEL_LABEL] as MockDataChannel
+        channel.state = DataChannel.State.CONNECTING
+
+        val publish = async { room.localParticipant.publishData("hello".toByteArray()) }
+        runCurrent()
+        assertTrue("published before the data channel opened", publish.isActive)
+
+        channel.state = DataChannel.State.OPEN
+        val result = publish.await()
+
+        assertTrue("publishData failed: ${result.exceptionOrNull()}", result.isSuccess)
+        assertEquals(1, channel.sentBuffers.size)
     }
 
     @Test
