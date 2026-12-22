@@ -130,7 +130,8 @@ class MockDataChannel(private val label: String?) : DataChannel(1L) {
             buffer.data.position(savedPos)
         }
         onSend?.invoke(buffer)
-        return sendResult
+        // libwebrtc refuses a send on a channel that is not open.
+        return sendResult && stateBacking == State.OPEN
     }
 
     override fun close() {

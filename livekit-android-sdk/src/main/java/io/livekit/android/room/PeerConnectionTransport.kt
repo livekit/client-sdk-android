@@ -44,11 +44,13 @@ import io.livekit.android.webrtc.peerconnection.executeBlockingOnRTCThread
 import io.livekit.android.webrtc.peerconnection.launchBlockingOnRTCThread
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import livekit.org.webrtc.IceCandidate
 import livekit.org.webrtc.MediaConstraints
 import livekit.org.webrtc.PeerConnection
@@ -229,11 +231,18 @@ constructor(
         return initialOffer != null
     }
 
+    /**
+     * Creates and sends an offer after a short wait. A request made during the wait replaces
+     * the earlier one.
+     *
+     * A request also cancels the job of the one before it, so the offer itself runs outside
+     * that cancellation: an offer that is set as the local description but not sent leaves the
+     * signaling state at have-local-offer with no answer to come, and every later offer waits
+     * on that answer.
+     */
     val negotiate = debounce<MediaConstraints?, Unit>(20, coroutineScope) {
-        if (it != null) {
-            createAndSendOffer(it)
-        } else {
-            createAndSendOffer()
+        withContext(NonCancellable) {
+            createAndSendOffer(it ?: MediaConstraints())
         }
     }
 
@@ -302,6 +311,9 @@ constructor(
                 }
                 if (currentOfferId > offerId) {
                     LKLog.i { "createAndSendOffer: simultaneous offer attempt? current: $currentOfferId, offer attempt: $offerId" }
+                    return
+                }
+                if (isClosed()) {
                     return
                 }
                 listener.onOffer(sdp, offerId)
@@ -498,11 +510,15 @@ constructor(
     }
 
     fun registerTrackBitrateInfo(cid: String, trackBitrateInfo: TrackBitrateInfo) {
-        trackBitrates[TrackBitrateInfoKey.Cid(cid)] = trackBitrateInfo
+        executeRTCIfNotClosed {
+            trackBitrates[TrackBitrateInfoKey.Cid(cid)] = trackBitrateInfo
+        }
     }
 
     fun registerTrackBitrateInfo(transceiver: RtpTransceiver, trackBitrateInfo: TrackBitrateInfo) {
-        trackBitrates[TrackBitrateInfoKey.Transceiver(transceiver)] = trackBitrateInfo
+        executeRTCIfNotClosed {
+            trackBitrates[TrackBitrateInfoKey.Transceiver(transceiver)] = trackBitrateInfo
+        }
     }
 
     /**
