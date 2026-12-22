@@ -477,10 +477,10 @@ class DualPeerConnectionTransportTest {
     // region resume
 
     @Test
-    fun prepareForIceRestartPreparesSubscriber() {
+    fun prepareForIceRestartLeavesSubscriberAndPublisherAlone() {
         transport().prepareForIceRestart()
 
-        verify(subscriber).prepareForIceRestart()
+        verify(subscriber, never()).prepareForIceRestart()
         verify(publisher, never()).prepareForIceRestart()
     }
 
