@@ -129,12 +129,12 @@ class PeerConnectionTransportTest {
      */
     private fun closeWhileTheRemoteDescriptionIsApplying(description: SessionDescription, offerId: Int) {
         runBlocking {
-            pc.holdRemoteDescriptionCallbacks = true
+            pc.holdsRemoteDescriptionCallbacks = true
             val applying = async(Dispatchers.Default) { transport.setRemoteDescription(description, offerId) }
             awaitHeldRemoteDescription()
 
             transport.close()
-            pc.completeHeldRemoteDescriptions()
+            pc.completeRemoteDescriptions()
             withTimeout(SDP_TIMEOUT_MS) { applying.await() }
         }
     }
@@ -339,11 +339,11 @@ class PeerConnectionTransportTest {
         transport.negotiate(null)
         awaitOffers(2)
 
-        pc.holdRemoteDescriptionCallbacks = true
+        pc.holdsRemoteDescriptionCallbacks = true
         transport.negotiate(iceRestart())
         awaitHeldRemoteDescription()
         transport.close()
-        pc.completeHeldRemoteDescriptions()
+        pc.completeRemoteDescriptions()
         awaitQueuedRTCWork()
 
         assertEquals(0, pc.offersCreatedAfterDispose)

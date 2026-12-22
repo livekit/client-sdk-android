@@ -128,10 +128,11 @@ class MockPeerConnection(
 
     /**
      * When set, [setRemoteDescription] applies the description right away but holds its callback
-     * until [completeHeldRemoteDescriptions], as when libwebrtc has applied a description but the
+     * until [completeRemoteDescriptions], as when libwebrtc has applied a description but the
      * callback has not reached the SDK yet.
      */
-    var holdRemoteDescriptionCallbacks = false
+    @Volatile
+    var holdsRemoteDescriptionCallbacks = false
     private val heldRemoteDescriptionCallbacks = mutableListOf<SdpObserver>()
 
     /**
@@ -143,7 +144,7 @@ class MockPeerConnection(
     /**
      * Reports success to every held [setRemoteDescription] callback, even after [dispose].
      */
-    fun completeHeldRemoteDescriptions() {
+    fun completeRemoteDescriptions() {
         val held = synchronized(heldRemoteDescriptionCallbacks) {
             heldRemoteDescriptionCallbacks.toList().also { heldRemoteDescriptionCallbacks.clear() }
         }
@@ -170,7 +171,7 @@ class MockPeerConnection(
         }
 
         remoteDesc = sdp
-        if (holdRemoteDescriptionCallbacks) {
+        if (holdsRemoteDescriptionCallbacks) {
             synchronized(heldRemoteDescriptionCallbacks) { heldRemoteDescriptionCallbacks.add(observer) }
         } else {
             observer.onSetSuccess()
