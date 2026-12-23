@@ -350,6 +350,24 @@ class PeerConnectionTransportTest {
     }
 
     @Test
+    fun closeWhileThePendingOfferIsBeingSetDoesNotApplyTheAnswerToTheDisposedConnection() = runBlocking {
+        val offer = initialOffer()
+        pc.holdsLocalDescriptionCallbacks = true
+        val applying = async(Dispatchers.Default) { transport.setRemoteDescription(answer(), offer.offerId) }
+        withTimeout(SDP_TIMEOUT_MS) {
+            while (pc.heldLocalDescriptionCount == 0) {
+                delay(5)
+            }
+        }
+
+        transport.close()
+        pc.completeLocalDescriptions()
+
+        assertTrue(withTimeout(SDP_TIMEOUT_MS) { applying.await() } is Either.Right)
+        assertNull("applied an answer after dispose", pc.remoteDesc)
+    }
+
+    @Test
     fun closeDuringFullReconnectPublisherAnswerKeepsQueuedCandidatesOutOfTheDisposedConnection() {
         runBlocking {
             transport.negotiate(iceRestart())
