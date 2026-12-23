@@ -126,6 +126,37 @@ class MockPeerConnection(
         }
     }
 
+    /**
+     * When set, [setRemoteDescription] applies the description right away but holds its callback
+     * until [completeRemoteDescriptions], as when libwebrtc has applied a description but the
+     * callback has not reached the SDK yet.
+     */
+    @Volatile
+    var holdsRemoteDescriptionCallbacks = false
+    private val heldRemoteDescriptionCallbacks = mutableListOf<SdpObserver>()
+
+    /**
+     * How many [setRemoteDescription] callbacks are held.
+     */
+    val heldRemoteDescriptionCount: Int
+        get() = synchronized(heldRemoteDescriptionCallbacks) { heldRemoteDescriptionCallbacks.size }
+
+    /**
+     * Reports success to every held [setRemoteDescription] callback, even after [dispose].
+     */
+    fun completeRemoteDescriptions() {
+        val held = synchronized(heldRemoteDescriptionCallbacks) {
+            heldRemoteDescriptionCallbacks.toList().also { heldRemoteDescriptionCallbacks.clear() }
+        }
+        held.forEach { it.onSetSuccess() }
+    }
+
+    /**
+     * How many candidates [addIceCandidate] received after [dispose].
+     */
+    @Volatile
+    var iceCandidatesAddedAfterDispose = 0
+
     override fun getRemoteDescription(): SessionDescription? = remoteDesc
     override fun setRemoteDescription(observer: SdpObserver, sdp: SessionDescription) {
         if (sdp.description.isEmpty()) {
@@ -140,7 +171,11 @@ class MockPeerConnection(
         }
 
         remoteDesc = sdp
-        observer.onSetSuccess()
+        if (holdsRemoteDescriptionCallbacks) {
+            synchronized(heldRemoteDescriptionCallbacks) { heldRemoteDescriptionCallbacks.add(observer) }
+        } else {
+            observer.onSetSuccess()
+        }
 
         if (signalingState() == SignalingState.STABLE) {
             moveToIceConnectionState(IceConnectionState.CONNECTED)
@@ -170,7 +205,16 @@ class MockPeerConnection(
      */
     var offerDescription: String = "local_offer"
 
+    /**
+     * How many offers [createOffer] created after [dispose].
+     */
+    @Volatile
+    var offersCreatedAfterDispose = 0
+
     override fun createOffer(observer: SdpObserver?, constraints: MediaConstraints?) {
+        if (closed) {
+            offersCreatedAfterDispose++
+        }
         lastOfferConstraints = constraints
         val sdp = SessionDescription(SessionDescription.Type.OFFER, offerDescription)
         observer?.onCreateSuccess(sdp)
@@ -193,6 +237,9 @@ class MockPeerConnection(
     }
 
     override fun addIceCandidate(candidate: IceCandidate?): Boolean {
+        if (closed) {
+            iceCandidatesAddedAfterDispose++
+        }
         return true
     }
 

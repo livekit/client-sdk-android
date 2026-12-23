@@ -149,17 +149,19 @@ constructor(
     }
 
     suspend fun setRemoteDescription(sd: SessionDescription, offerId: Int): Either<Unit, String?> {
-        val result = launchRTCIfNotClosed {
+        val result = launchRTCIfNotClosed<Either<Unit, String?>?> {
             if (sd.type == SessionDescription.Type.ANSWER && isStaleAnswer(offerId)) {
                 return@launchRTCIfNotClosed Either.Right("Old offer, ignoring. Expected: ${latestOfferId.get()}, actual: $offerId")
             }
             initialOffer?.let {
-                val localResult = peerConnection.setLocalDescription(it.sessionDescription)
+                val localResult = awaitUnlessClosed { peerConnection.setLocalDescription(it.sessionDescription) }
+                    ?: return@launchRTCIfNotClosed null
                 if (localResult is Either.Right) {
                     return@launchRTCIfNotClosed Either.Right("Could not set the initial offer: ${localResult.value}")
                 }
             }
-            val result = peerConnection.setRemoteDescription(sd)
+            val result = awaitUnlessClosed { peerConnection.setRemoteDescription(sd) }
+                ?: return@launchRTCIfNotClosed null
             initialOffer = null
             if (result is Either.Left) {
                 pendingCandidates.forEach { pending ->
@@ -270,7 +272,8 @@ constructor(
                     if (iceRestart && curSd != null) {
                         // TODO: handle when ICE restart is needed but we don't have a remote description
                         // the best thing to do is to recreate the peerconnection
-                        peerConnection.setRemoteDescription(curSd)
+                        awaitUnlessClosed { peerConnection.setRemoteDescription(curSd) }
+                            ?: return@launchRTCIfNotClosed
                     } else {
                         renegotiate = true
                         return@launchRTCIfNotClosed
@@ -344,13 +347,11 @@ constructor(
      * is closed.
      */
     private suspend fun createMungedOffer(constraints: MediaConstraints): Either<MungedOffer, String?> {
-        val sdpOffer = when (val outcome = peerConnection.createOffer(constraints)) {
+        val outcome = awaitUnlessClosed { peerConnection.createOffer(constraints) }
+            ?: return Either.Right("PCT is closed.")
+        val sdpOffer = when (outcome) {
             is Either.Left -> outcome.value
             is Either.Right -> return Either.Right(outcome.value)
-        }
-
-        if (isClosed()) {
-            return Either.Right("PCT is closed.")
         }
 
         // WARP (draft-uberti-tsvwg-warp) shows up as a=goog-sped-v1 (DTLS handshake carried
@@ -571,6 +572,17 @@ constructor(
         return launchRTCIfNotClosed {
             peerConnection.signalingState()
         } ?: SignalingState.CLOSED
+    }
+
+    /**
+     * Runs [wait], an SDP call that suspends until libwebrtc calls back. The RTC thread is free
+     * during the wait, so [close] can dispose [peerConnection] before it returns.
+     *
+     * @return the result of [wait], or null if this transport was closed during it.
+     */
+    private inline fun <T> awaitUnlessClosed(wait: () -> T): T? {
+        val result = wait()
+        return if (isClosed()) null else result
     }
 
     @OptIn(ExperimentalContracts::class)

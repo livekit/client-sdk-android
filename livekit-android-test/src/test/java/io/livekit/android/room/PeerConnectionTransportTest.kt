@@ -23,11 +23,14 @@ import io.livekit.android.test.mock.MockPeerConnection
 import io.livekit.android.test.mock.MockRTCThreadToken
 import io.livekit.android.util.Either
 import io.livekit.android.webrtc.JainSdpUtilsTest
+import io.livekit.android.webrtc.peerconnection.executeBlockingOnRTCThread
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
+import livekit.org.webrtc.IceCandidate
 import livekit.org.webrtc.MediaConstraints
 import livekit.org.webrtc.MockPeerConnectionFactory
 import livekit.org.webrtc.PeerConnection
@@ -93,6 +96,46 @@ class PeerConnectionTransportTest {
             while (listener.offers.size < count) {
                 delay(10)
             }
+        }
+    }
+
+    private fun remoteOffer(description: String) = SessionDescription(SessionDescription.Type.OFFER, description)
+
+    private fun iceRestart() = MediaConstraints().apply {
+        mandatory.add(MediaConstraints.KeyValuePair(MediaConstraintKeys.ICE_RESTART, MediaConstraintKeys.TRUE))
+    }
+
+    private fun candidate(index: Int) = IceCandidate("0", 0, "candidate:$index 1 udp 2130706431 10.0.2.2 7882 typ host")
+
+    private suspend fun awaitHeldRemoteDescription() {
+        withTimeout(SDP_TIMEOUT_MS) {
+            while (pc.heldRemoteDescriptionCount == 0) {
+                delay(5)
+            }
+        }
+    }
+
+    /**
+     * Waits for the RTC thread to run everything queued on it so far, such as a coroutine
+     * that a released SDP callback resumed.
+     */
+    private fun awaitQueuedRTCWork() {
+        executeBlockingOnRTCThread(MockRTCThreadToken()) {}
+    }
+
+    /**
+     * Applies [description] with its callback held, closes the transport, then releases the
+     * callback, as when a disconnect or full reconnect lands during the wait.
+     */
+    private fun closeWhileTheRemoteDescriptionIsApplying(description: SessionDescription, offerId: Int) {
+        runBlocking {
+            pc.holdsRemoteDescriptionCallbacks = true
+            val applying = async(Dispatchers.Default) { transport.setRemoteDescription(description, offerId) }
+            awaitHeldRemoteDescription()
+
+            transport.close()
+            pc.completeRemoteDescriptions()
+            withTimeout(SDP_TIMEOUT_MS) { applying.await() }
         }
     }
 
@@ -274,6 +317,81 @@ class PeerConnectionTransportTest {
 
     // endregion
 
+    // region close during an SDP wait
+
+    @Test
+    fun closeDuringIceRestartKeepsQueuedCandidatesOutOfTheDisposedConnection() {
+        runBlocking { transport.setRemoteDescription(remoteOffer("remote_offer"), 1) }
+        transport.prepareForIceRestart()
+        transport.addIceCandidate(candidate(1))
+        transport.addIceCandidate(candidate(2))
+
+        closeWhileTheRemoteDescriptionIsApplying(remoteOffer("remote_ice_restart_offer"), 2)
+
+        assertEquals(0, pc.iceCandidatesAddedAfterDispose)
+    }
+
+    @Test
+    fun closeDuringIceRestartOverAPendingOfferCreatesNoOfferOnTheDisposedConnection() = runBlocking {
+        transport.negotiate(null)
+        awaitOffers(1)
+        transport.setRemoteDescription(answer(), 1)
+        transport.negotiate(null)
+        awaitOffers(2)
+
+        pc.holdsRemoteDescriptionCallbacks = true
+        transport.negotiate(iceRestart())
+        awaitHeldRemoteDescription()
+        transport.close()
+        pc.completeRemoteDescriptions()
+        awaitQueuedRTCWork()
+
+        assertEquals(0, pc.offersCreatedAfterDispose)
+    }
+
+    @Test
+    fun closeWhileThePendingOfferIsBeingSetDoesNotApplyTheAnswerToTheDisposedConnection() = runBlocking {
+        val offer = initialOffer()
+        pc.holdsLocalDescriptionCallbacks = true
+        val applying = async(Dispatchers.Default) { transport.setRemoteDescription(answer(), offer.offerId) }
+        withTimeout(SDP_TIMEOUT_MS) {
+            while (pc.heldLocalDescriptionCount == 0) {
+                delay(5)
+            }
+        }
+
+        transport.close()
+        pc.completeLocalDescriptions()
+
+        assertTrue(withTimeout(SDP_TIMEOUT_MS) { applying.await() } is Either.Right)
+        assertNull("applied an answer after dispose", pc.remoteDesc)
+    }
+
+    @Test
+    fun closeDuringFullReconnectPublisherAnswerKeepsQueuedCandidatesOutOfTheDisposedConnection() {
+        runBlocking {
+            transport.negotiate(iceRestart())
+            awaitOffers(1)
+        }
+        transport.addIceCandidate(candidate(1))
+        transport.addIceCandidate(candidate(2))
+
+        closeWhileTheRemoteDescriptionIsApplying(answer(), 1)
+
+        assertEquals(0, pc.iceCandidatesAddedAfterDispose)
+    }
+
+    @Test
+    fun closeDuringFirstNegotiationKeepsQueuedCandidatesOutOfTheDisposedConnection() {
+        transport.addIceCandidate(candidate(1))
+
+        closeWhileTheRemoteDescriptionIsApplying(remoteOffer("remote_offer"), 1)
+
+        assertEquals(0, pc.iceCandidatesAddedAfterDispose)
+    }
+
+    // endregion
+
     private object NoopSdpObserver : SdpObserver {
         override fun onCreateSuccess(sdp: SessionDescription?) {}
         override fun onSetSuccess() {}
@@ -283,6 +401,7 @@ class PeerConnectionTransportTest {
 
     companion object {
         private const val OFFER_TIMEOUT_MS = 2_000L
+        private const val SDP_TIMEOUT_MS = 2_000L
         private const val DD_EXTENSION_URI = "https://aomediacodec.github.io/av1-rtp-spec/#dependency-descriptor-rtp-header-extension"
 
         /** Comfortably longer than the negotiate debounce. */
