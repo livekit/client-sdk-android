@@ -580,7 +580,7 @@ constructor(
      *
      * @return the result of [wait], or null if this transport was closed during it.
      */
-    private suspend inline fun <T> awaitUnlessClosed(wait: () -> T): T? {
+    private inline fun <T> awaitUnlessClosed(wait: () -> T): T? {
         val result = wait()
         return if (isClosed()) null else result
     }
