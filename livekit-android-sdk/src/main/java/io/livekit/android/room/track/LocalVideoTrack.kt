@@ -218,6 +218,9 @@ constructor(
         closeableManager.close()
     }
 
+    private val renderers: List<VideoSink>
+        get() = dispatchObserver?.registeredSinks() ?: sinks.toList()
+
     override fun addRenderer(renderer: VideoSink) {
         if (dispatchObserver != null) {
             dispatchObserver?.registerSink(renderer)
@@ -372,14 +375,15 @@ constructor(
             videoProcessor
         )
 
-        // migrate video sinks to the new track
-        for (sink in sinks) {
-            oldRtcTrack.removeSink(sink)
-            newTrack.addRenderer(sink)
-        }
+        val attachedRenderers = renderers
+        attachedRenderers.forEach { removeRenderer(it) }
 
         capturer = newTrack.capturer
         rtcTrack = newTrack.rtcTrack
+        dispatchObserver = newTrack.dispatchObserver
+
+        attachedRenderers.forEach { addRenderer(it) }
+
         this.options = options
         // Keeps this track's frame metadata settings and frame ID counter on the new processor.
         frameMetadataStamper = newTrack.frameMetadataStamper
