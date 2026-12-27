@@ -228,6 +228,16 @@ class RTCEngineMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePe
 
     @Test
     fun regionFailoverDiscardsFailedJoinParticipants() = runTest {
+        assertRegionFailoverDiscardsFailedJoinParticipants { wsFactory.ws.cancel() }
+    }
+
+    @Test
+    fun regionFailoverDiscardsFailedJoinParticipantsOnNormalClose() = runTest {
+        assertRegionFailoverDiscardsFailedJoinParticipants { wsFactory.ws.close(1000, "server closed") }
+    }
+
+    private suspend fun TestScope.assertRegionFailoverDiscardsFailedJoinParticipants(closeSignal: () -> Unit) {
+        val collector = EventCollector(room.events, coroutineRule.scope)
         val firstParticipant = TestData.REMOTE_PARTICIPANT
         val sharedParticipant = firstParticipant.toBuilder()
             .setIdentity("shared-participant")
@@ -237,7 +247,6 @@ class RTCEngineMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePe
         val secondParticipant = firstParticipant.toBuilder()
             .setIdentity("second-participant")
             .setSid("second-sid")
-            .clearTracks()
             .build()
         val refreshedParticipant = sharedParticipant.toBuilder()
             .setSid("shared-new-sid")
@@ -255,7 +264,7 @@ class RTCEngineMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePe
                     requireNotNull(rtcEngine.regionUrlProvider).setServerReportedRegions(
                         RegionSettings(listOf(RegionInfo("fallback", "https://fallback.livekit.cloud", 1))),
                     )
-                    wsFactory.ws.cancel()
+                    closeSignal()
                 }
             }
         }
@@ -282,6 +291,36 @@ class RTCEngineMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePe
         assertTrue(failedDataTrackManager.closed)
         assertTrue(failedDataTrackManager !== remoteDataTrackManagerFactory.manager)
         assertEquals(1, remoteDataTrackManagerFactory.manager.handledJoinResponses.size)
+        val events = collector.stopCollecting()
+        assertEquals(0, events.count { it is RoomEvent.ParticipantDisconnected })
+        assertEquals(0, events.count { it is RoomEvent.TrackUnpublished })
+        assertEquals(0, events.count { it is RoomEvent.TrackUnsubscribed })
+        assertEquals(0, events.count { it is RoomEvent.DataTrackUnpublished })
+
+        // Actual departures must still be reported after the successful join.
+        remoteDataTrackManagerFactory.manager.simulateTrackPublished(
+            name = "telemetry",
+            publisherIdentity = secondParticipant.identity,
+            sid = "DT_real_departure",
+        )
+        runCurrent()
+        val departureCollector = EventCollector(room.events, coroutineRule.scope)
+        runCurrent()
+        simulateMessageFromServer(
+            LivekitRtc.SignalResponse.newBuilder()
+                .setUpdate(
+                    LivekitRtc.ParticipantUpdate.newBuilder().addParticipants(
+                        secondParticipant.toBuilder().setState(LivekitModels.ParticipantInfo.State.DISCONNECTED),
+                    ),
+                )
+                .build(),
+        )
+        runCurrent()
+        val departureEvents = departureCollector.stopCollecting()
+        assertEquals(1, departureEvents.count { it is RoomEvent.ParticipantDisconnected })
+        assertEquals(secondParticipant.tracksCount, departureEvents.count { it is RoomEvent.TrackUnpublished })
+        assertEquals(1, departureEvents.count { it is RoomEvent.DataTrackUnpublished })
+        assertEquals(null, room.getParticipantByIdentity(secondParticipant.identity))
     }
 
     @Test
