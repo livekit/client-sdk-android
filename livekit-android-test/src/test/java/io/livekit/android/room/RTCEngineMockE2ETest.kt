@@ -227,6 +227,64 @@ class RTCEngineMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePe
     }
 
     @Test
+    fun regionFailoverDiscardsFailedJoinParticipants() = runTest {
+        val firstParticipant = TestData.REMOTE_PARTICIPANT
+        val sharedParticipant = firstParticipant.toBuilder()
+            .setIdentity("shared-participant")
+            .setSid("shared-old-sid")
+            .clearTracks()
+            .build()
+        val secondParticipant = firstParticipant.toBuilder()
+            .setIdentity("second-participant")
+            .setSid("second-sid")
+            .clearTracks()
+            .build()
+        val refreshedParticipant = sharedParticipant.toBuilder()
+            .setSid("shared-new-sid")
+            .build()
+        fun joinWithParticipants(vararg participants: LivekitModels.ParticipantInfo) =
+            TestData.JOIN.toBuilder()
+                .setJoin(TestData.JOIN.join.toBuilder().clearOtherParticipants().addAllOtherParticipants(participants.toList()))
+                .build()
+
+        val roomListener = requireNotNull(rtcEngine.listener)
+        rtcEngine.listener = object : RTCEngine.Listener by roomListener {
+            override fun onJoinResponse(response: LivekitRtc.JoinResponse) {
+                roomListener.onJoinResponse(response)
+                if (response.otherParticipantsList.any { it.identity == firstParticipant.identity }) {
+                    requireNotNull(rtcEngine.regionUrlProvider).setServerReportedRegions(
+                        RegionSettings(listOf(RegionInfo("fallback", "https://fallback.livekit.cloud", 1))),
+                    )
+                    wsFactory.ws.cancel()
+                }
+            }
+        }
+        val connectJob = async {
+            room.connect(
+                url = "wss://initial.livekit.cloud",
+                token = "token",
+                options = ConnectOptions(singlePeerConnection = singlePeerConnection),
+            )
+        }
+        prepareSignal(joinWithParticipants(firstParticipant, sharedParticipant))
+        runCurrent()
+        assertEquals("fallback.livekit.cloud", wsFactory.request.url.host)
+        val failedDataTrackManager = remoteDataTrackManagerFactory.manager
+        wsFactory.listener.onOpen(wsFactory.ws, createOpenResponse(wsFactory.request))
+        simulateMessageFromServer(joinWithParticipants(secondParticipant, refreshedParticipant))
+        connectJob.await()
+        connectPeerConnection()
+
+        assertEquals(Room.State.CONNECTED, room.state)
+        assertEquals(setOf(secondParticipant.identity, refreshedParticipant.identity), room.remoteParticipants.keys.map { it.value }.toSet())
+        assertEquals(refreshedParticipant.sid, room.getParticipantByIdentity(refreshedParticipant.identity)?.sid?.value)
+        assertEquals(null, room.getParticipantBySid(sharedParticipant.sid))
+        assertTrue(failedDataTrackManager.closed)
+        assertTrue(failedDataTrackManager !== remoteDataTrackManagerFactory.manager)
+        assertEquals(1, remoteDataTrackManagerFactory.manager.handledJoinResponses.size)
+    }
+
+    @Test
     fun joinFailureWithoutFallbackReportsFailedToConnectOnce() = runTest {
         val collector = EventCollector(room.events, coroutineRule.scope)
         val connectJob = async {

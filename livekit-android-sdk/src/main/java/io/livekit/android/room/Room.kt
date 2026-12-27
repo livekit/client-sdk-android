@@ -665,6 +665,7 @@ constructor(
 
                         nextUrl = cycleRegionUrlProvider?.getNextBestRegionUrl()
                         if (nextUrl != null) {
+                            discardFailedJoinAttempt()
                             LKLog.d(e) { "Connection to $connectUrl failed, retrying with another region: $nextUrl" }
                         } else {
                             throw e // rethrow since no more regions to try.
@@ -1193,6 +1194,16 @@ constructor(
                 coroutineScope.cancel()
             }
         }
+    }
+
+    private fun discardFailedJoinAttempt() {
+        // A JoinResponse may already have populated the room before the signal socket closes.
+        // A different region's response is a new snapshot, not an update to the failed one.
+        remoteParticipants.keys.toList().forEach { identity -> handleParticipantDisconnect(identity) }
+        sidToIdentity.clear()
+        // Closes the previous signal/peer connections and clears the data-track managers, while
+        // preserving the Room's connecting state, local participant setup and E2EE configuration.
+        engine.close("Retrying initial connection in another region")
     }
 
     /**
