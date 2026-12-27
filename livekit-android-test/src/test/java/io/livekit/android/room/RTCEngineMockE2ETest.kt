@@ -40,6 +40,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.takeWhile
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import livekit.LivekitModels
@@ -180,6 +181,49 @@ class RTCEngineMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePe
             "Expected RoomException.ConnectException, got $connectResult",
             connectResult is RoomException.ConnectException,
         )
+    }
+
+    @Test
+    fun joinFailsIfSignalSocketFailsBeforeEngineOpens() = runTest {
+        assertJoinFailsAfterSignalClose { wsFactory.ws.cancel() }
+    }
+
+    @Test
+    fun joinFailsIfSignalSocketClosesBeforeEngineOpens() = runTest {
+        assertJoinFailsAfterSignalClose { wsFactory.ws.close(1000, "server closed") }
+    }
+
+    private suspend fun TestScope.assertJoinFailsAfterSignalClose(closeSignal: () -> Unit) {
+        val roomListener = requireNotNull(rtcEngine.listener)
+        rtcEngine.listener = object : RTCEngine.Listener by roomListener {
+            override fun onJoinResponse(response: LivekitRtc.JoinResponse) {
+                roomListener.onJoinResponse(response)
+                // Force the socket to close after the join response but before the engine opens.
+                assertTrue(rtcEngine.client.isConnected)
+                closeSignal()
+                assertFalse(rtcEngine.client.isConnected)
+            }
+        }
+        val connectJob = async {
+            runCatching {
+                room.connect(
+                    url = TestData.EXAMPLE_URL,
+                    token = "token",
+                    options = ConnectOptions(singlePeerConnection = singlePeerConnection),
+                )
+            }
+        }
+        prepareSignal()
+        advanceUntilIdle()
+        val error = connectJob.await().exceptionOrNull()
+        assertTrue("Expected ConnectException, got $error", error is RoomException.ConnectException)
+        assertEquals(Room.State.DISCONNECTED, room.state)
+        assertEquals(ConnectionState.DISCONNECTED, rtcEngine.connectionState)
+
+        // A failed join should leave the same room reusable.
+        rtcEngine.listener = roomListener
+        connect()
+        assertEquals(Room.State.CONNECTED, room.state)
     }
 
     @Test

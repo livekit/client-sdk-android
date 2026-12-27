@@ -387,7 +387,7 @@ internal constructor(
                     .toByteArray(),
         )
         listener?.reattachRemoteDataTracks()
-        isClosed = false
+        markJoinOpen()
         listener?.onSignalConnected(false)
 
         isSubscriberPrimary = !effectiveOptions.singlePeerConnection && joinResponse.subscriberPrimary
@@ -407,6 +407,15 @@ internal constructor(
         client.onReadyForResponses()
 
         return@coroutineScope joinResponse
+    }
+
+    private fun markJoinOpen() {
+        isClosed = false
+        // A close before the engine was opened could not trigger a reconnect.
+        // Fail the join instead of returning successfully on a closed signal socket.
+        if (!client.isConnected) {
+            throw RoomException.ConnectException("Signal connection closed during join")
+        }
     }
 
     /** Without FlexFEC for the room, video receivers do not negotiate flexfec-03. */

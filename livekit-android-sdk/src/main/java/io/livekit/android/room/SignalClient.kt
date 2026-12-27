@@ -819,8 +819,9 @@ constructor(
                     version = serverVersion
                 )
                 lastJoinEncoded = encoded
-                joinContinuation?.resumeWith(Result.success(ConnectResult.Join(response.join)))
+                val cont = joinContinuation
                 joinContinuation = null
+                cont?.resumeWith(Result.success(ConnectResult.Join(response.join)))
             } else if (response.hasLeave()) {
                 // Some reconnects may immediately send leave back without a join response first.
                 handleSignalResponseImpl(ws, response, encoded)
