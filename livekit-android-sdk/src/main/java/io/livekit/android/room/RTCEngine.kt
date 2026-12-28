@@ -379,6 +379,8 @@ internal constructor(
         // Participants first, then the original join bytes (Swift order): UniFFI discovers
         // tracks once publishers are registered, and re-encoding would drop newer fields.
         listener?.onJoinResponse(joinResponse)
+        // The data-track manager can announce publications as soon as it receives the join.
+        markJoinOpen()
         incomingDataTrackManager.handleSfuJoinResponse(
             client.lastJoinEncoded
                 ?: LivekitRtc.SignalResponse.newBuilder()
@@ -387,7 +389,6 @@ internal constructor(
                     .toByteArray(),
         )
         listener?.reattachRemoteDataTracks()
-        markJoinOpen()
         listener?.onSignalConnected(false)
 
         isSubscriberPrimary = !effectiveOptions.singlePeerConnection && joinResponse.subscriberPrimary

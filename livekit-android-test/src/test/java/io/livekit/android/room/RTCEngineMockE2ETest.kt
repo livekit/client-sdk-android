@@ -194,6 +194,7 @@ class RTCEngineMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePe
     }
 
     private suspend fun TestScope.assertJoinFailsAfterSignalClose(closeSignal: () -> Unit) {
+        val collector = EventCollector(room.events, coroutineRule.scope)
         val roomListener = requireNotNull(rtcEngine.listener)
         rtcEngine.listener = object : RTCEngine.Listener by roomListener {
             override fun onJoinResponse(response: LivekitRtc.JoinResponse) {
@@ -213,12 +214,20 @@ class RTCEngineMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePe
                 )
             }
         }
-        prepareSignal()
+        prepareSignal(
+            TestData.JOIN.toBuilder()
+                .setJoin(TestData.JOIN.join.toBuilder().addOtherParticipants(TestData.REMOTE_PARTICIPANT))
+                .build(),
+        )
         advanceUntilIdle()
         val error = connectJob.await().exceptionOrNull()
         assertTrue("Expected ConnectException, got $error", error is RoomException.ConnectException)
         assertEquals(Room.State.DISCONNECTED, room.state)
         assertEquals(ConnectionState.DISCONNECTED, rtcEngine.connectionState)
+        assertTrue(room.remoteParticipants.isEmpty())
+        val events = collector.stopCollecting()
+        assertEquals(0, events.count { it is RoomEvent.ParticipantDisconnected })
+        assertEquals(0, events.count { it is RoomEvent.TrackUnpublished })
 
         // A failed join should leave the same room reusable.
         rtcEngine.listener = roomListener
@@ -236,13 +245,22 @@ class RTCEngineMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePe
         assertRegionFailoverDiscardsFailedJoinParticipants { wsFactory.ws.close(1000, "server closed") }
     }
 
-    private suspend fun TestScope.assertRegionFailoverDiscardsFailedJoinParticipants(closeSignal: () -> Unit) {
+    @Test
+    fun regionFailoverPublishesOnlyFallbackDataTracks() = runTest {
+        assertRegionFailoverDiscardsFailedJoinParticipants(withFallbackTracks = true) { wsFactory.ws.cancel() }
+    }
+
+    private suspend fun TestScope.assertRegionFailoverDiscardsFailedJoinParticipants(
+        withFallbackTracks: Boolean = false,
+        closeSignal: () -> Unit,
+    ) {
         val collector = EventCollector(room.events, coroutineRule.scope)
         val firstParticipant = TestData.REMOTE_PARTICIPANT
         val sharedParticipant = firstParticipant.toBuilder()
             .setIdentity("shared-participant")
             .setSid("shared-old-sid")
             .clearTracks()
+            .addDataTracks(LivekitModels.DataTrackInfo.newBuilder().setPubHandle(1).setSid("DT_old").setName("telemetry"))
             .build()
         val secondParticipant = firstParticipant.toBuilder()
             .setIdentity("second-participant")
@@ -250,6 +268,13 @@ class RTCEngineMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePe
             .build()
         val refreshedParticipant = sharedParticipant.toBuilder()
             .setSid("shared-new-sid")
+            .apply {
+                if (withFallbackTracks) {
+                    addDataTracks(LivekitModels.DataTrackInfo.newBuilder().setPubHandle(2).setSid("DT_new").setName("position"))
+                } else {
+                    clearDataTracks()
+                }
+            }
             .build()
         fun joinWithParticipants(vararg participants: LivekitModels.ParticipantInfo) =
             TestData.JOIN.toBuilder()
@@ -264,6 +289,8 @@ class RTCEngineMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePe
                     requireNotNull(rtcEngine.regionUrlProvider).setServerReportedRegions(
                         RegionSettings(listOf(RegionInfo("fallback", "https://fallback.livekit.cloud", 1))),
                     )
+                    // Exercise cleanup even when the incoming manager was created before the join completed.
+                    rtcEngine.onDataTrackSubscriberHandles(byteArrayOf())
                     closeSignal()
                 }
             }
@@ -283,6 +310,7 @@ class RTCEngineMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePe
         simulateMessageFromServer(joinWithParticipants(secondParticipant, refreshedParticipant))
         connectJob.await()
         connectPeerConnection()
+        runCurrent()
 
         assertEquals(Room.State.CONNECTED, room.state)
         assertEquals(setOf(secondParticipant.identity, refreshedParticipant.identity), room.remoteParticipants.keys.map { it.value }.toSet())
@@ -291,7 +319,13 @@ class RTCEngineMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePe
         assertTrue(failedDataTrackManager.closed)
         assertTrue(failedDataTrackManager !== remoteDataTrackManagerFactory.manager)
         assertEquals(1, remoteDataTrackManagerFactory.manager.handledJoinResponses.size)
+        val expectedSids = refreshedParticipant.dataTracksList.map { it.sid }.sorted()
+        val attached = room.remoteParticipants.values.flatMap { it.dataTracks.values }
+        assertEquals(expectedSids, attached.map { it.info.sid.value }.sorted())
         val events = collector.stopCollecting()
+        val published = events.filterIsInstance<RoomEvent.DataTrackPublished>()
+        assertEquals(expectedSids, published.map { it.track.info.sid.value }.sorted())
+        assertTrue(published.all { it.participant.sid.value == refreshedParticipant.sid })
         assertEquals(0, events.count { it is RoomEvent.ParticipantDisconnected })
         assertEquals(0, events.count { it is RoomEvent.TrackUnpublished })
         assertEquals(0, events.count { it is RoomEvent.TrackUnsubscribed })

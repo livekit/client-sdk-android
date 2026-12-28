@@ -24,6 +24,7 @@ import io.livekit.ffi.NoHandle
 import io.livekit.ffi.RemoteDataTrack
 import io.livekit.ffi.RemoteDataTrackManagerDelegate
 import io.livekit.ffi.RemoteDataTrackManagerInterface
+import livekit.LivekitRtc
 import uniffi.livekit_datatrack.DecryptionProvider
 
 class MockRemoteDataTrackManagerFactory : RemoteDataTrackManagerFactory {
@@ -86,6 +87,12 @@ class MockRemoteDataTrackManager(
     override fun handleSfuJoinResponse(res: ByteArray) {
         checkNotDestroyed()
         handledJoinResponses.add(res)
+        // Discover pre-existing tracks from the same join bytes as the native manager.
+        for (publisher in LivekitRtc.SignalResponse.parseFrom(res).join.otherParticipantsList) {
+            for (track in publisher.dataTracksList) {
+                simulateTrackPublished(track.name, publisher.identity, track.sid)
+            }
+        }
     }
 
     override fun handleSfuParticipantUpdate(res: ByteArray, localParticipantIdentity: String) {

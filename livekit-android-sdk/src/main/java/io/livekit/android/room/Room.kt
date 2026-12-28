@@ -1190,8 +1190,9 @@ constructor(
                 networkCallbackManager.unregisterCallback()
                 hasLostConnectivity = false
 
+                val failedInitialJoin = state == State.CONNECTING && reason == DisconnectReason.JOIN_FAILURE
                 state = State.DISCONNECTED
-                cleanupRoom()
+                cleanupRoom(notifyParticipants = !failedInitialJoin)
                 engine.close()
 
                 localParticipant.dispose()
@@ -1216,12 +1217,12 @@ constructor(
     /**
      * Removes all participants and tracks from the room.
      */
-    private fun cleanupRoom() {
+    private fun cleanupRoom(notifyParticipants: Boolean) {
         e2eeManager?.dispose()
         e2eeManager = null
         localParticipant.cleanup()
         remoteParticipants.keys.toMutableSet() // copy keys to avoid concurrent modifications.
-            .forEach { sid -> handleParticipantDisconnect(sid) }
+            .forEach { sid -> handleParticipantDisconnect(sid, notify = notifyParticipants) }
 
         // The loop above only reaches calls addressed to a participant the room knows about.
         // Sweep up anything else, so no caller is left waiting on a room that has gone.
