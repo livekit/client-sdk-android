@@ -1183,8 +1183,15 @@ constructor(
                 hasLostConnectivity = false
 
                 state = State.DISCONNECTED
+
+                // Track removal disables its cryptor. Keep cryptors enabled until the peer
+                // connections close so any frames still in flight stay encrypted.
+                val manager = e2eeManager
+                e2eeManager = null
                 cleanupRoom()
                 engine.close()
+                engine.e2EEManager = null
+                manager?.dispose()
 
                 localParticipant.dispose()
 
@@ -1199,8 +1206,6 @@ constructor(
      * Removes all participants and tracks from the room.
      */
     private fun cleanupRoom() {
-        e2eeManager?.dispose()
-        e2eeManager = null
         localParticipant.cleanup()
         remoteParticipants.keys.toMutableSet() // copy keys to avoid concurrent modifications.
             .forEach { sid -> handleParticipantDisconnect(sid) }

@@ -58,6 +58,7 @@ import livekit.org.webrtc.FrameMetadataTransformer
 import livekit.org.webrtc.FrameTransformer
 import livekit.org.webrtc.FrameTransformerChain
 import livekit.org.webrtc.MockPeerConnectionFactory
+import livekit.org.webrtc.PeerConnection
 import livekit.org.webrtc.RtpReceiver
 import livekit.org.webrtc.RtpSender
 import livekit.org.webrtc.VideoSource
@@ -294,6 +295,13 @@ class FrameMetadataMockE2ETest : MockE2ETest() {
 
         Mockito.verify(created.chain).dispose()
         Mockito.verify(sendTransformers().single()).dispose()
+        val cryptor = factory.senderCryptors.single()
+        Mockito.verify(cryptor).dispose()
+        Mockito.clearInvocations(cryptor)
+
+        room.disconnect()
+
+        Mockito.verifyNoInteractions(cryptor)
     }
 
     @Test
@@ -745,6 +753,38 @@ class FrameMetadataMockE2ETest : MockE2ETest() {
         assertNull(firstTrack.lookupFrameMetadata(1234L))
         assertEquals(1, receiveTransformers().size)
         assertNull(remoteVideoTrack().lookupFrameMetadata(1234L))
+    }
+
+    @Test
+    fun disconnectDisposesFrameCryptorsAfterPeerConnectionsClose() = runTest {
+        enableE2EE()
+        connect()
+        room.localParticipant.publishAudioTrack(createMockLocalAudioTrack())
+        joinRemoteParticipant(emptyList())
+        subscribeRemoteVideo()
+
+        val publisher = getPublisherPeerConnection()
+        val subscriber = getSubscriberPeerConnection()
+        val executor = RecordingRtcExecutor()
+        overrideExecutorAndDispatcher(executor, coroutineRule.dispatcher)
+        val cryptors = listOf(factory.senderCryptors.single(), factory.receiverCryptors.single())
+        cryptors.forEach { cryptor ->
+            Mockito.doAnswer {
+                assertTrue(executor.isRunningTask)
+                assertEquals(PeerConnection.PeerConnectionState.CLOSED, publisher.connectionState())
+                assertEquals(PeerConnection.PeerConnectionState.CLOSED, subscriber.connectionState())
+                null
+            }.`when`(cryptor).dispose()
+        }
+
+        room.disconnect()
+
+        cryptors.forEach { cryptor ->
+            Mockito.verify(cryptor, Mockito.never()).isEnabled = false
+            Mockito.verify(cryptor).dispose()
+        }
+        assertNull(room.e2eeManager)
+        assertNull(component.rtcEngine().e2EEManager)
     }
 
     @Test

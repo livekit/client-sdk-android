@@ -35,6 +35,7 @@ import io.livekit.android.room.track.Track
 import io.livekit.android.room.track.TrackPublication
 import io.livekit.android.util.LKLog
 import io.livekit.android.webrtc.peerconnection.RTCThreadToken
+import io.livekit.android.webrtc.peerconnection.executeBlockingOnRTCThread
 import io.livekit.android.webrtc.peerconnection.executeOnRTCThread
 import livekit.LivekitModels.Encryption
 import livekit.org.webrtc.FrameCryptor
@@ -313,8 +314,10 @@ constructor(
     }
 
     internal fun dispose() {
-        (keyProvider as? KeyIndexObservable)?.removeKeyIndexObserver(this)
-        dataPacketCryptorManager.dispose()
+        executeBlockingOnRTCThread(rtcThreadToken) {
+            cleanup()
+            dataPacketCryptorManager.dispose()
+        }
     }
 
     fun encrypt(byteArray: ByteArray): EncryptedPacket? {
