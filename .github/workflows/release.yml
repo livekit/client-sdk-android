@@ -37,7 +37,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.merge_commit_sha || inputs.ref || github.sha }}
       - id: verwalter
-        uses: livekit/verwalter@9da894a1e4f7d298095a961be60c818afd47905b # v0.32.0-rc.1
+        uses: livekit/verwalter@fdd5d50cee3ed37bc946d01925ef391c03d48619 # v0.32.0
         with:
           command: gate
 
@@ -55,7 +55,7 @@ jobs:
           submodules: recursive
 
       - name: Set up JDK 17
-        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version: '17'
           distribution: 'adopt'
@@ -83,7 +83,7 @@ jobs:
           ref: ${{ github.event.pull_request.merge_commit_sha || inputs.ref || github.sha }}
           fetch-depth: 0
       - id: verwalter
-        uses: livekit/verwalter@9da894a1e4f7d298095a961be60c818afd47905b # v0.32.0-rc.1
+        uses: livekit/verwalter@fdd5d50cee3ed37bc946d01925ef391c03d48619 # v0.32.0
         with:
           command: release
           # On a run by hand, report the package even when its release is
@@ -110,7 +110,7 @@ jobs:
           submodules: recursive
 
       - name: Set up JDK 17
-        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version: '17'
           distribution: 'adopt'
@@ -135,7 +135,7 @@ jobs:
 
       # Runs publish.command from verwalter.toml, skipped when Maven Central
       # already has the version.
-      - uses: livekit/verwalter@9da894a1e4f7d298095a961be60c818afd47905b # v0.32.0-rc.1
+      - uses: livekit/verwalter@fdd5d50cee3ed37bc946d01925ef391c03d48619 # v0.32.0
         env:
           GH_TOKEN: ${{ github.token }}
         with:
@@ -155,7 +155,7 @@ jobs:
           ref: ${{ github.event.pull_request.merge_commit_sha || inputs.ref || github.sha }}
           fetch-depth: 0
 
-      - uses: livekit/verwalter@9da894a1e4f7d298095a961be60c818afd47905b # v0.32.0-rc.1
+      - uses: livekit/verwalter@fdd5d50cee3ed37bc946d01925ef391c03d48619 # v0.32.0
         with:
           command: status
           args: --check --wait 90m
@@ -197,7 +197,7 @@ jobs:
 
       - name: Set up JDK 17
         if: steps.release.outputs.prerelease == 'false' && (github.event.pull_request.base.ref || github.ref_name) == 'main'
-        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version: '17'
           distribution: 'adopt'
