@@ -36,7 +36,9 @@ import io.livekit.android.webrtc.SdpExt
 import io.livekit.android.webrtc.SdpFmtp
 import io.livekit.android.webrtc.getExts
 import io.livekit.android.webrtc.getFmtps
+import io.livekit.android.webrtc.ensureStereoFmtpParam
 import io.livekit.android.webrtc.ensureStereoOpus
+import io.livekit.android.webrtc.findOpusPayloadType
 import io.livekit.android.webrtc.getMsid
 import io.livekit.android.webrtc.getRtps
 import io.livekit.android.webrtc.isConnected
@@ -390,6 +392,9 @@ constructor(
             if (mediaDesc.media.mediaType == "audio") {
                 if (singlePeerConnection) {
                     ensureOpusNack(mediaDesc)
+                    findOpusPayloadType(mediaDesc)?.let { payloadType ->
+                        ensureStereoFmtpParam(mediaDesc, payloadType)
+                    }
                 }
             } else if (mediaDesc.media.mediaType == "video") {
                 ensureVideoDDExtensionForSVC(mediaDesc)

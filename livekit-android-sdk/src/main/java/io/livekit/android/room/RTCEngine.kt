@@ -60,7 +60,6 @@ import io.livekit.android.webrtc.DataPacketBuffer
 import io.livekit.android.webrtc.DataPacketItem
 import io.livekit.android.webrtc.RTCStatsGetter
 import io.livekit.android.webrtc.copy
-import io.livekit.android.webrtc.ensureStereoOpus
 import io.livekit.android.webrtc.excludeFlexFecFromReceiver
 import io.livekit.android.webrtc.isConnected
 import io.livekit.android.webrtc.isDisconnected

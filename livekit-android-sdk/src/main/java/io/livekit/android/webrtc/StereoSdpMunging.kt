@@ -114,7 +114,7 @@ private fun isPublisherStereo(mediaDesc: MediaDescription): Boolean {
     return false
 }
 
-private fun findOpusPayloadType(mediaDesc: MediaDescription): Long? {
+internal fun findOpusPayloadType(mediaDesc: MediaDescription): Long? {
     for ((_, rtp) in mediaDesc.getRtps()) {
         if (rtp.codec.equals(OPUS_CODEC, ignoreCase = true)) {
             return rtp.payload
@@ -129,7 +129,7 @@ add the stereo=1 parameter itself or received packets are decoded as mono. An
 existing conflicting value such as stereo=0 is replaced, since the decoder
 honors the first stereo parameter and would otherwise stay mono.
 */
-private fun ensureStereoFmtpParam(mediaDesc: MediaDescription, payloadType: Long) {
+internal fun ensureStereoFmtpParam(mediaDesc: MediaDescription, payloadType: Long) {
     var fmtpFound = false
     for ((attribute, fmtp) in mediaDesc.getFmtps()) {
         if (fmtp.payload != payloadType) {
