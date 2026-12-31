@@ -36,7 +36,10 @@ import io.livekit.android.util.rethrowIfCancellationSignal
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
@@ -514,9 +517,11 @@ internal constructor(
                 reader.destroy()
                 return
             }
-            deliver {
+            val pump = pumpText(reader)
+            val receiver = TextStreamReceiver(info, pump.channel, pump.job)
+            deliver(onFailure = receiver::cancel) {
                 handler.invoke(
-                    TextStreamReceiver(info, pumpText(reader)),
+                    receiver,
                     Participant.Identity(identity),
                 )
             }
@@ -534,9 +539,11 @@ internal constructor(
                 reader.destroy()
                 return
             }
-            deliver {
+            val pump = pumpBytes(reader)
+            val receiver = ByteStreamReceiver(info, pump.channel, pump.job)
+            deliver(onFailure = receiver::cancel) {
                 handler.invoke(
-                    ByteStreamReceiver(info, pumpBytes(reader)),
+                    receiver,
                     Participant.Identity(identity),
                 )
             }
@@ -579,15 +586,26 @@ internal constructor(
      * Handlers are app code and are not required to return promptly, so running them inline would
      * let one of them stall the core's runtime thread and with it every other incoming stream.
      */
-    private fun deliver(block: () -> Unit) {
+    private fun deliver(onFailure: () -> Unit, block: () -> Unit) {
         coroutineScope.launch {
+            var completed = false
             try {
                 block()
+                completed = true
             } catch (e: Exception) {
                 LKLog.e(e) { "Unhandled exception when invoking stream handler!" }
+            } finally {
+                if (!completed) {
+                    onFailure()
+                }
             }
         }
     }
+
+    private data class IncomingPump(
+        val channel: Channel<ByteArray>,
+        val job: Job,
+    )
 
     /**
      * Drains an FFI reader into the channel the public receivers are built on.
@@ -596,7 +614,7 @@ internal constructor(
      * `readNext` / `readAll` surface exactly as it was: the channel closes normally when the
      * stream ends, or with a [StreamException] when it fails.
      */
-    private fun pumpBytes(reader: FfiByteStreamReader): Channel<ByteArray> {
+    private fun pumpBytes(reader: FfiByteStreamReader): IncomingPump {
         return pump(reader) { reader.next() }
     }
 
@@ -607,7 +625,7 @@ internal constructor(
      * Lossless: the core splits text on character boundaries, so every piece is independently
      * valid UTF-8. Round-tripping keeps [TextStreamReceiver]'s public constructor untouched.
      */
-    private fun pumpText(reader: FfiTextStreamReader): Channel<ByteArray> {
+    private fun pumpText(reader: FfiTextStreamReader): IncomingPump {
         return pump(reader) { reader.next()?.toByteArray(Charsets.UTF_8) }
     }
 
@@ -615,10 +633,14 @@ internal constructor(
      * [reader] is released once drained, however that happens. Uniffi's handle map owns the core's
      * reader until then, and leaving it to the cleaner ties a native object to a JVM object far too
      * small for the GC to feel any urgency about.
+     *
+     * Started atomically before handler delivery is queued so that if the room closes or the
+     * receiver is cancelled before its first dispatch, `finally` still runs and destroys [reader].
      */
-    private fun pump(reader: FfiDisposable, next: suspend () -> ByteArray?): Channel<ByteArray> {
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun pump(reader: FfiDisposable, next: suspend () -> ByteArray?): IncomingPump {
         val channel = Channel<ByteArray>(capacity = Channel.UNLIMITED)
-        coroutineScope.launch {
+        val job = coroutineScope.launch(start = CoroutineStart.ATOMIC) {
             try {
                 while (true) {
                     val chunk = withContext(ffiDispatcher) { next() } ?: break
@@ -643,7 +665,7 @@ internal constructor(
                 reader.destroy()
             }
         }
-        return channel
+        return IncomingPump(channel, job)
     }
 
     // region Writer destinations

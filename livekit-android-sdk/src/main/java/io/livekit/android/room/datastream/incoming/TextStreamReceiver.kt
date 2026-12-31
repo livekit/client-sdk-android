@@ -18,6 +18,7 @@ package io.livekit.android.room.datastream.incoming
 
 import io.livekit.android.room.Room
 import io.livekit.android.room.datastream.TextStreamInfo
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -31,11 +32,14 @@ import kotlinx.coroutines.flow.receiveAsFlow
  *
  * @see Room.registerTextStreamHandler
  */
-class TextStreamReceiver(
+class TextStreamReceiver internal constructor(
     /** Metadata for this stream. */
     val info: TextStreamInfo,
     source: Channel<ByteArray>,
-) : BaseStreamReceiver<String>(source) {
+    pumpJob: Job?,
+) : BaseStreamReceiver<String>(source, pumpJob) {
+    constructor(info: TextStreamInfo, source: Channel<ByteArray>) : this(info, source, null)
+
     override val flow: Flow<String> = source.receiveAsFlow()
         .map { bytes -> bytes.toString(Charsets.UTF_8) }
 }

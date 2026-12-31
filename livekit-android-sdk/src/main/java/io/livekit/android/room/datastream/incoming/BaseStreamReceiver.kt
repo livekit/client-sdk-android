@@ -17,6 +17,7 @@
 package io.livekit.android.room.datastream.incoming
 
 import io.livekit.android.room.datastream.StreamException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -28,8 +29,14 @@ import kotlinx.coroutines.flow.fold
  * @see [flow]
  * @see [readNext]
  * @see [readAll]
+ * @see [cancel]
+ * @see [cancelAndJoin]
  */
-abstract class BaseStreamReceiver<T>(private val source: Channel<ByteArray>) {
+abstract class BaseStreamReceiver<T> internal constructor(
+    private val source: Channel<ByteArray>,
+    private val pumpJob: Job?,
+) {
+    constructor(source: Channel<ByteArray>) : this(source, null)
 
     /**
      * A [Flow] of stream data as it arrives.
@@ -79,5 +86,31 @@ abstract class BaseStreamReceiver<T>(private val source: Channel<ByteArray>) {
             acc.add(value)
             return@fold acc
         }
+    }
+
+    /**
+     * Stops reading this stream, discards any buffered chunks that have not been consumed yet,
+     * and cancels the underlying stream reader task.
+     *
+     * Cancelling an individual receiver does not disconnect the room or affect other active
+     * streams. Calling this method multiple times or after the stream has already completed
+     * has no effect.
+     */
+    fun cancel() {
+        source.cancel()
+        pumpJob?.cancel()
+    }
+
+    /**
+     * Cancels this receiver via [cancel] and suspends until its underlying stream reader task
+     * has finished releasing stream resources.
+     *
+     * Waiting for completion is cancellable: if the calling coroutine is already cancelled
+     * (for example, inside a `finally` block after a timeout), wrap the call in
+     * `withContext(NonCancellable)` when you need to await cleanup completion.
+     */
+    suspend fun cancelAndJoin() {
+        cancel()
+        pumpJob?.join()
     }
 }

@@ -26,6 +26,7 @@ import io.livekit.android.room.participant.Participant
 import io.livekit.android.test.BaseTest
 import io.livekit.android.util.UniffiNativeLibrary
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.Channel
 import livekit.LivekitModels
 import livekit.LivekitModels.DataPacket
 import livekit.LivekitModels.DataStream
@@ -656,6 +657,117 @@ class DataStreamsV2ReceiveTest : BaseTest() {
         dataStreams.handleIncoming(header(text = true, inlineContent = "ok".toByteArray()))
 
         assertEquals("ok", awaitTextStream().readAll().joinToString(""))
+    }
+
+    // endregion
+
+    // region Receiver cancellation
+
+    private suspend fun awaitOpenStreamCount(expected: ULong) {
+        val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+        while (dataStreams.openStreamCount() != expected && System.nanoTime() < deadline) {
+            coroutineRule.dispatcher.scheduler.runCurrent()
+            Thread.sleep(10)
+        }
+        assertEquals(expected, dataStreams.openStreamCount())
+    }
+
+    @Test
+    fun cancellingByteReceiverReleasesSilentStreamInCoreAndDiscardsBufferedChunks() = runTest {
+        dataStreams.handleIncoming(header(text = false, totalLength = 4096))
+        dataStreams.handleIncoming(chunk(byteArrayOf(1), index = 0))
+        val receiver = awaitByteStream()
+        assertEquals(listOf<Byte>(1), receiver.readNext().toList())
+        assertEquals(1uL, dataStreams.openStreamCount())
+
+        dataStreams.handleIncoming(chunk(ByteArray(256) { 2 }, index = 1))
+        dataStreams.handleIncoming(chunk(ByteArray(256) { 3 }, index = 2))
+        Thread.sleep(20)
+        coroutineRule.dispatcher.scheduler.runCurrent()
+
+        receiver.cancelAndJoin()
+        // Idempotent when called again.
+        receiver.cancelAndJoin()
+
+        assertTrue(runCatching { receiver.readNext() }.isFailure)
+        awaitOpenStreamCount(0uL)
+    }
+
+    @Test
+    fun cancellingTextReceiverReleasesSilentStreamInCore() = runTest {
+        dataStreams.handleIncoming(header(text = true, totalLength = 100))
+        dataStreams.handleIncoming(chunk("partial".toByteArray(), index = 0))
+        val receiver = awaitTextStream()
+        assertEquals(1uL, dataStreams.openStreamCount())
+
+        receiver.cancelAndJoin()
+
+        assertTrue(runCatching { receiver.readNext() }.isFailure)
+        awaitOpenStreamCount(0uL)
+    }
+
+    @Test
+    fun cancellingOneStreamLeavesSiblingByteAndTextStreamsIntact() = runTest {
+        dataStreams.handleIncoming(header(text = false, totalLength = 100, streamId = "cancel-byte"))
+        dataStreams.handleIncoming(header(text = false, totalLength = 4, streamId = "keep-byte"))
+        dataStreams.handleIncoming(header(text = true, totalLength = 5, streamId = "keep-text"))
+        awaitCondition { byteStreams.size == 2 && textStreams.size == 1 }
+        assertEquals(3uL, dataStreams.openStreamCount())
+
+        val toCancel = byteStreams.first { it.first.info.id == "cancel-byte" }.first
+        val keepByte = byteStreams.first { it.first.info.id == "keep-byte" }.first
+        val keepText = textStreams.single().first
+
+        toCancel.cancelAndJoin()
+        awaitOpenStreamCount(2uL)
+
+        val expectedBytes = byteArrayOf(10, 20, 30, 40)
+        dataStreams.handleIncoming(chunk(expectedBytes, index = 0, streamId = "keep-byte"))
+        dataStreams.handleIncoming(trailer(streamId = "keep-byte"))
+
+        dataStreams.handleIncoming(chunk("hello".toByteArray(), index = 0, streamId = "keep-text"))
+        dataStreams.handleIncoming(trailer(streamId = "keep-text"))
+
+        assertEquals(expectedBytes.toList(), keepByte.readAll().reduce { a, b -> a + b }.toList())
+        assertEquals("hello", keepText.readAll().joinToString(""))
+        awaitOpenStreamCount(0uL)
+    }
+
+    @Test
+    fun synchronousHandlerExceptionCancelsItsReceiverAndReleasesStreamInCore() = runTest {
+        dataStreams.registerByteStreamHandler("throwing-byte") { _, _ ->
+            throw IllegalStateException("handler boom")
+        }
+        dataStreams.registerTextStreamHandler("throwing-text") { _, _ ->
+            throw IllegalStateException("handler boom")
+        }
+
+        dataStreams.handleIncoming(header(text = false, totalLength = 100, topic = "throwing-byte", streamId = "err-b"))
+        dataStreams.handleIncoming(header(text = true, totalLength = 100, topic = "throwing-text", streamId = "err-t"))
+
+        awaitOpenStreamCount(0uL)
+
+        // Subsequent streams on valid handlers still succeed.
+        dataStreams.handleIncoming(header(text = true, inlineContent = "still alive".toByteArray(), streamId = "ok-after"))
+        assertEquals("still alive", awaitTextStream().readAll().joinToString(""))
+    }
+
+    @Test
+    fun twoArgumentPublicConstructorsRemainCompatible() = runTest {
+        dataStreams.handleIncoming(header(text = false, inlineContent = byteArrayOf(1), streamId = "meta-b"))
+        dataStreams.handleIncoming(header(text = true, inlineContent = "a".toByteArray(), streamId = "meta-t"))
+        val byteInfo = awaitByteStream().info
+        val textInfo = awaitTextStream().info
+
+        val byteChannel = Channel<ByteArray>(Channel.UNLIMITED).apply { trySend(byteArrayOf(42)) }
+        val legacyByteReceiver = ByteStreamReceiver(byteInfo, byteChannel)
+        legacyByteReceiver.cancelAndJoin()
+        assertTrue(byteChannel.tryReceive().isClosed)
+
+        val textChannel = Channel<ByteArray>(Channel.UNLIMITED).apply { trySend("hi".toByteArray()) }
+        val legacyTextReceiver = TextStreamReceiver(textInfo, textChannel)
+        legacyTextReceiver.cancelAndJoin()
+        assertTrue(textChannel.tryReceive().isClosed)
     }
 
     // endregion
