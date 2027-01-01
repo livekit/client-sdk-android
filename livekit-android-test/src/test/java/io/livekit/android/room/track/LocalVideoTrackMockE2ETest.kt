@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 LiveKit, Inc.
+ * Copyright 2026-2027 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
