@@ -133,7 +133,10 @@ constructor(
     }
 
     override fun prepareForIceRestart() {
-        subscriber.prepareForIceRestart()
+        // Do not put the subscriber into the ICE restart state. Only setRemoteDescription clears
+        // it, and on a same-node resume the server sends the subscriber no new offer, so remote
+        // candidates would be queued and never applied. The server sends the offer before the
+        // candidates that belong to it, so there is nothing to hold back.
     }
 
     override fun updateRTCConfig(config: RTCConfiguration) {
