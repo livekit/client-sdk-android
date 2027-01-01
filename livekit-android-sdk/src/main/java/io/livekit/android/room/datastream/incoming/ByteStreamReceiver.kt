@@ -18,6 +18,7 @@ package io.livekit.android.room.datastream.incoming
 
 import io.livekit.android.room.Room
 import io.livekit.android.room.datastream.ByteStreamInfo
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -29,10 +30,13 @@ import kotlinx.coroutines.flow.receiveAsFlow
  *
  * @see Room.registerByteStreamHandler
  */
-class ByteStreamReceiver(
+class ByteStreamReceiver internal constructor(
     /** Metadata for this stream. */
     val info: ByteStreamInfo,
     channel: Channel<ByteArray>,
-) : BaseStreamReceiver<ByteArray>(channel) {
+    pumpJob: Job?,
+) : BaseStreamReceiver<ByteArray>(channel, pumpJob) {
+    constructor(info: ByteStreamInfo, channel: Channel<ByteArray>) : this(info, channel, null)
+
     override val flow: Flow<ByteArray> = channel.receiveAsFlow()
 }
