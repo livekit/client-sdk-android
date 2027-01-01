@@ -1,5 +1,5 @@
 /*
- * Copyright 2023-2026 LiveKit, Inc.
+ * Copyright 2023-2027 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,7 +16,9 @@
 
 package io.livekit.android.test.mock
 
+import livekit.org.webrtc.CapturerObserver
 import livekit.org.webrtc.FrameMetadataTransformer
+import livekit.org.webrtc.VideoFrame
 import livekit.org.webrtc.VideoProcessor
 import livekit.org.webrtc.VideoSource
 
@@ -27,6 +29,15 @@ class MockVideoSource(nativeSource: Long = 100) : VideoSource(nativeSource) {
 
     var videoProcessor: VideoProcessor? = null
         private set
+
+    // The real observer calls into native WebRTC code, which isn't available in unit tests.
+    private val noopCapturerObserver = object : CapturerObserver {
+        override fun onCapturerStarted(success: Boolean) = Unit
+        override fun onCapturerStopped() = Unit
+        override fun onFrameCaptured(frame: VideoFrame) = Unit
+    }
+
+    override fun getCapturerObserver(): CapturerObserver = noopCapturerObserver
 
     override fun dispose() {
     }
