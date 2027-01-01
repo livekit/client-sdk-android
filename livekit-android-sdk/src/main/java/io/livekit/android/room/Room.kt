@@ -665,6 +665,7 @@ constructor(
 
                         nextUrl = cycleRegionUrlProvider?.getNextBestRegionUrl()
                         if (nextUrl != null) {
+                            discardFailedJoinAttempt()
                             LKLog.d(e) { "Connection to $connectUrl failed, retrying with another region: $nextUrl" }
                         } else {
                             throw e // rethrow since no more regions to try.
@@ -941,19 +942,26 @@ constructor(
         }
     }
 
-    private fun handleParticipantDisconnect(identity: Participant.Identity) {
+    private fun handleParticipantDisconnect(identity: Participant.Identity, notify: Boolean = true) {
         val newParticipants = mutableRemoteParticipants.toMutableMap()
         val removedParticipant = newParticipants.remove(identity) ?: return
-        val unpublishedDataSids = removedParticipant.unpublishDataTracks()
+        val unpublishedDataSids = if (notify) {
+            removedParticipant.unpublishDataTracks()
+        } else {
+            removedParticipant.detachDataTracks()
+            emptyList()
+        }
         removedParticipant.trackPublications.values.toList().forEach { publication ->
-            removedParticipant.unpublishTrack(publication.sid, true)
+            removedParticipant.unpublishTrack(publication.sid, notify)
         }
 
         mutableRemoteParticipants = newParticipants
         for (sid in unpublishedDataSids) {
             eventBus.postEvent(RoomEvent.DataTrackUnpublished(this, removedParticipant, sid), coroutineScope)
         }
-        eventBus.postEvent(RoomEvent.ParticipantDisconnected(this, removedParticipant), coroutineScope)
+        if (notify) {
+            eventBus.postEvent(RoomEvent.ParticipantDisconnected(this, removedParticipant), coroutineScope)
+        }
 
         localParticipant.handleParticipantDisconnect(identity)
 
@@ -1182,8 +1190,9 @@ constructor(
                 networkCallbackManager.unregisterCallback()
                 hasLostConnectivity = false
 
+                val failedInitialJoin = state == State.CONNECTING && reason == DisconnectReason.JOIN_FAILURE
                 state = State.DISCONNECTED
-                cleanupRoom()
+                cleanupRoom(notifyParticipants = !failedInitialJoin)
                 engine.close()
 
                 localParticipant.dispose()
@@ -1195,15 +1204,25 @@ constructor(
         }
     }
 
+    private fun discardFailedJoinAttempt() {
+        // A JoinResponse may already have populated the room before the signal socket closes.
+        // A different region's response is a new snapshot, not an update to the failed one.
+        remoteParticipants.keys.toList().forEach { identity -> handleParticipantDisconnect(identity, notify = false) }
+        sidToIdentity.clear()
+        // Closes the previous signal/peer connections and clears the data-track managers, while
+        // preserving the Room's connecting state, local participant setup and E2EE configuration.
+        engine.close("Retrying initial connection in another region")
+    }
+
     /**
      * Removes all participants and tracks from the room.
      */
-    private fun cleanupRoom() {
+    private fun cleanupRoom(notifyParticipants: Boolean) {
         e2eeManager?.dispose()
         e2eeManager = null
         localParticipant.cleanup()
         remoteParticipants.keys.toMutableSet() // copy keys to avoid concurrent modifications.
-            .forEach { sid -> handleParticipantDisconnect(sid) }
+            .forEach { sid -> handleParticipantDisconnect(sid, notify = notifyParticipants) }
 
         // The loop above only reaches calls addressed to a participant the room knows about.
         // Sweep up anything else, so no caller is left waiting on a room that has gone.

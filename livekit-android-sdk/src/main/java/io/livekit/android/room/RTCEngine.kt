@@ -379,6 +379,8 @@ internal constructor(
         // Participants first, then the original join bytes (Swift order): UniFFI discovers
         // tracks once publishers are registered, and re-encoding would drop newer fields.
         listener?.onJoinResponse(joinResponse)
+        // The data-track manager can announce publications as soon as it receives the join.
+        markJoinOpen()
         incomingDataTrackManager.handleSfuJoinResponse(
             client.lastJoinEncoded
                 ?: LivekitRtc.SignalResponse.newBuilder()
@@ -387,7 +389,6 @@ internal constructor(
                     .toByteArray(),
         )
         listener?.reattachRemoteDataTracks()
-        isClosed = false
         listener?.onSignalConnected(false)
 
         isSubscriberPrimary = !effectiveOptions.singlePeerConnection && joinResponse.subscriberPrimary
@@ -407,6 +408,15 @@ internal constructor(
         client.onReadyForResponses()
 
         return@coroutineScope joinResponse
+    }
+
+    private fun markJoinOpen() {
+        isClosed = false
+        // A close before the engine was opened could not trigger a reconnect.
+        // Fail the join instead of returning successfully on a closed signal socket.
+        if (!client.isConnected) {
+            throw RoomException.ConnectException("Signal connection closed during join")
+        }
     }
 
     /** Without FlexFEC for the room, video receivers do not negotiate flexfec-03. */
