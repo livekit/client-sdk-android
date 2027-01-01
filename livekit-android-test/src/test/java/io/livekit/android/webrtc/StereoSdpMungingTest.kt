@@ -80,6 +80,49 @@ class StereoSdpMungingTest {
         assertEquals(1, stereoFmtps.size)
     }
 
+    @Test
+    fun ensureStereoFmtpParamAddsStereoWhenMissing() {
+        val media = audioMedia(NO_STEREO_OFFER_DESCRIPTION)
+
+        ensureStereoFmtpParam(media, findOpusPayloadType(media)!!)
+
+        val fmtp = media.getFmtps().first { (_, fmtp) -> fmtp.payload == 111L }
+        assertTrue(fmtp.second.config.split(";").any { it.trim() == "stereo=1" })
+    }
+
+    @Test
+    fun ensureStereoFmtpParamReplacesConflictingStereo() {
+        val media = audioMedia(ANSWER_WITH_MONO_STEREO_DESCRIPTION)
+
+        ensureStereoFmtpParam(media, findOpusPayloadType(media)!!)
+
+        val stereoParams = media.getFmtps()
+            .first { (_, fmtp) -> fmtp.payload == 111L }
+            .second.config.split(";")
+            .map { it.trim() }
+            .filter { it.startsWith("stereo=") }
+        assertEquals(listOf("stereo=1"), stereoParams)
+    }
+
+    @Test
+    fun ensureStereoFmtpParamDoesNotDuplicateStereo() {
+        val media = audioMedia(ANSWER_WITH_STEREO_DESCRIPTION)
+
+        ensureStereoFmtpParam(media, findOpusPayloadType(media)!!)
+
+        val stereoFmtps = media.getFmtps()
+            .filter { (_, fmtp) ->
+                fmtp.payload == 111L && fmtp.config.split(";").any { it.trim() == "stereo=1" }
+            }
+        assertEquals(1, stereoFmtps.size)
+    }
+
+    private fun audioMedia(sdp: String): MediaDescription =
+        sdpFactory.createSessionDescription(sdp)
+            .getMediaDescriptions(true)
+            .filterIsInstance<MediaDescription>()
+            .first { it.getAttribute("mid") == "1" }
+
     private fun answerOf(sdp: String): SessionDescription =
         SessionDescription(SessionDescription.Type.ANSWER, sdp)
 
