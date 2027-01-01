@@ -970,7 +970,8 @@ constructor(
         if (sid == localParticipant.sid) {
             return localParticipant
         } else {
-            return remoteParticipants[sidToIdentity[sid]]
+            // The identity may have moved on to a newer session with a different sid.
+            return remoteParticipants[sidToIdentity[sid]]?.takeIf { it.sid == sid }
         }
     }
 
@@ -1409,13 +1410,13 @@ constructor(
     /**
      * @suppress
      */
-    override fun onUpdateParticipants(updates: List<LivekitModels.ParticipantInfo>) {
-        for (info in updates) {
-            val participantSid = Participant.Sid(info.sid)
+    override fun onUpdateParticipants(updates: List<LivekitModels.ParticipantInfo>): List<LivekitModels.ParticipantInfo> {
+        val applied = ArrayList<LivekitModels.ParticipantInfo>(updates.size)
+        for (update in updates) {
+            val participantSid = Participant.Sid(update.sid)
             // LiveKit server doesn't send identity info prior to version 1.5.2 in disconnect updates
             // so we try to map an empty identity to an already known sID manually
-
-            @Suppress("NAME_SHADOWING") var info = info
+            var info = update
             if (info.identity.isNullOrBlank()) {
                 info = with(info.toBuilder()) {
                     identity = sidToIdentity[participantSid]?.value ?: ""
@@ -1427,16 +1428,22 @@ constructor(
 
             if (localParticipant.identity == participantIdentity) {
                 localParticipant.updateFromInfo(info)
+                applied.add(update)
                 continue
             }
 
-            val isNewParticipant = !remoteParticipants.contains(participantIdentity)
+            val existingParticipant = remoteParticipants[participantIdentity]
+            if (existingParticipant?.isOlderSession(info) == true) {
+                LKLog.d { "Ignoring update for an older session of ${info.identity}: ${info.sid}, current: ${existingParticipant.sid}" }
+                continue
+            }
+            applied.add(update)
 
             if (info.state == LivekitModels.ParticipantInfo.State.DISCONNECTED) {
                 handleParticipantDisconnect(participantIdentity)
             } else {
                 val participant = getOrCreateRemoteParticipant(participantIdentity, info)
-                if (isNewParticipant) {
+                if (existingParticipant == null) {
                     eventBus.postEvent(RoomEvent.ParticipantConnected(this, participant), coroutineScope)
                 } else {
                     participant.updateFromInfo(info)
@@ -1444,6 +1451,7 @@ constructor(
                 }
             }
         }
+        return applied
     }
 
     /**
