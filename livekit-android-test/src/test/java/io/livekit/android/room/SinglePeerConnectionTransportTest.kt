@@ -364,6 +364,20 @@ class SinglePeerConnectionTransportTest {
     }
 
     @Test
+    fun handleMediaSectionsRequirementConfiguresVideoReceivers() = runTest {
+        val configured = mutableListOf<MediaType>()
+        val transport = SinglePeerConnectionTransport(
+            publisher = publisher,
+            publisherState = publisherState,
+            configureVideoReceiver = { transceiver -> configured.add(transceiver.mediaType) },
+        )
+
+        transport.handleMediaSectionsRequirement(requirement(audios = 2, videos = 3))
+
+        assertEquals(List(3) { MediaType.MEDIA_TYPE_VIDEO }, configured)
+    }
+
+    @Test
     fun handleMediaSectionsRequirementWithNoSectionsAddsNothing() = runTest {
         transport().handleMediaSectionsRequirement(requirement(audios = 0, videos = 0))
 

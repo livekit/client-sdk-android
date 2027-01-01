@@ -37,11 +37,14 @@ import java.util.concurrent.ConcurrentHashMap
  * [handleMediaSectionsRequirement].
  *
  * @param publisherState connection state of [publisher], as reported by its observer.
+ * @param configureVideoReceiver applied to each receiving video transceiver before it is
+ *   negotiated, e.g. to keep `flexfec-03` out of a room without FlexFEC.
  */
 @Suppress("TooManyFunctions")
 internal class SinglePeerConnectionTransport(
     override val publisher: PeerConnectionTransport,
     private val publisherState: PeerConnectionStateObservable,
+    private val configureVideoReceiver: ((RtpTransceiver) -> Unit)? = null,
 ) : Transport {
     private val midToTrackId: MutableMap<String, String> = ConcurrentHashMap<String, String>()
 
@@ -108,7 +111,8 @@ internal class SinglePeerConnectionTransport(
                 addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO, transceiverInit)
             }
             for (i in 0..<requirement.numVideos) {
-                addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO, transceiverInit)
+                val transceiver = addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO, transceiverInit)
+                configureVideoReceiver?.invoke(transceiver)
             }
         }
     }
