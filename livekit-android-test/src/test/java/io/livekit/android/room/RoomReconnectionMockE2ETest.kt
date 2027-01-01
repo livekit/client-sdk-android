@@ -434,4 +434,28 @@ class RoomReconnectionMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(s
         trackFactory = mock(LocalVideoTrack.Factory::class.java),
         rtcThreadToken = MockRTCThreadToken(),
     )
+
+    @Test
+    fun fullReconnectStopsFeatureUpdatesFromOldPublication() = runTest {
+        room.setReconnectionType(ReconnectType.FORCE_FULL_RECONNECT)
+        connect()
+
+        val audioTrack = createMockLocalAudioTrack()
+        room.localParticipant.publishAudioTrack(track = audioTrack)
+
+        fullReconnect()
+
+        val baseline = countAudioTrackFeatureUpdates()
+        assertTrue(audioTrack.applyOptions(audioTrack.options.copy(echoCancellation = false)).isSuccess)
+        testScheduler.advanceUntilIdle()
+
+        assertEquals(1, countAudioTrackFeatureUpdates() - baseline)
+    }
+
+    private fun countAudioTrackFeatureUpdates() = wsFactory.ws.sentRequests.count { requestString ->
+        LivekitRtc.SignalRequest.newBuilder()
+            .mergeFrom(requestString.toPBByteString())
+            .build()
+            .hasUpdateAudioTrack()
+    }
 }
