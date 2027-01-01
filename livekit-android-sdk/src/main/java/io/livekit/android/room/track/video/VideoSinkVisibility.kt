@@ -1,5 +1,5 @@
 /*
- * Copyright 2023-2025 LiveKit, Inc.
+ * Copyright 2023-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -96,14 +96,25 @@ class ViewVisibility(private val view: View) : VideoSinkVisibility() {
     private val viewRect = Rect()
     private val windowRect = Rect()
 
+    private val recalculateRunnable = Runnable {
+        recalculateScheduled = false
+        recalculate()
+    }
+    private var recalculateScheduled = false
+
+    /**
+     * Schedules a [recalculate] after a short delay to coalesce bursts of layout and scroll events.
+     *
+     * If a recalculation is already scheduled, it is left in place. Restarting the delay on every
+     * event would keep postponing the recalculation for as long as something in the window keeps
+     * laying out (for example a timer), so a view that became visible would never be reported.
+     */
     private fun scheduleRecalculate() {
-        handler.removeCallbacksAndMessages(null)
-        handler.postDelayed(
-            {
-                recalculate()
-            },
-            2000,
-        )
+        if (recalculateScheduled) {
+            return
+        }
+        recalculateScheduled = true
+        handler.postDelayed(recalculateRunnable, RECALCULATE_DELAY_MS)
     }
 
     /**
@@ -157,7 +168,8 @@ class ViewVisibility(private val view: View) : VideoSinkVisibility() {
 
     override fun close() {
         super.close()
-        handler.removeCallbacksAndMessages(null)
+        handler.removeCallbacks(recalculateRunnable)
+        recalculateScheduled = false
         view.viewTreeObserver.removeOnScrollChangedListener(scrollListener)
         view.viewTreeObserver.removeOnGlobalLayoutListener(globalLayoutListener)
         if (view is Notifier && view.viewVisibility == this) {
@@ -165,3 +177,5 @@ class ViewVisibility(private val view: View) : VideoSinkVisibility() {
         }
     }
 }
+
+private const val RECALCULATE_DELAY_MS = 2000L
