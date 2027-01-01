@@ -1,5 +1,5 @@
 /*
- * Copyright 2025 LiveKit, Inc.
+ * Copyright 2025-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -39,16 +39,15 @@ void main() {
         return;
     }
 
-    float sigma = u_radius;
+    const int MAX_SAMPLES = 16;
+    int radius = clamp(int(ceil(u_radius)), 1, MAX_SAMPLES);
+    float sigma = max(1.0, u_radius * 0.5);
     float twoSigmaSq = 2.0 * sigma * sigma;
     float totalWeight = 0.0;
     vec3 result = vec3(0.0);
-    const int MAX_SAMPLES = 16;
-    int radius = int(min(float(MAX_SAMPLES), ceil(u_radius)));
 
-    for (int i = -MAX_SAMPLES; i <= MAX_SAMPLES; ++i) {
+    for (int i = -radius; i <= radius; ++i) {
         float offset = float(i);
-        if (abs(offset) > float(radius)) continue;
         float weight = exp(-(offset * offset) / twoSigmaSq);
         vec2 sampleCoord = texCoords + u_direction * u_texelSize * offset;
         result += texture(u_texture, sampleCoord).rgb * weight;
