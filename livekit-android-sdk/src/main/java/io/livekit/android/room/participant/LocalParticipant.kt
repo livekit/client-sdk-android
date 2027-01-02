@@ -1,5 +1,5 @@
 /*
- * Copyright 2023-2026 LiveKit, Inc.
+ * Copyright 2023-2027 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -896,8 +896,11 @@ internal constructor(
                 LKLog.v { "add track publication $publication" }
 
                 publishListener?.onPublishSuccess(publication)
-                internalListener?.onTrackPublished(publication, this)
-                eventBus.postEvent(ParticipantEvent.LocalTrackPublished(this, publication), scope)
+                // The listener can unpublish the track, which leaves no sender to set up encryption on.
+                if (trackPublications[publication.sid] === publication) {
+                    internalListener?.onTrackPublished(publication, this)
+                    eventBus.postEvent(ParticipantEvent.LocalTrackPublished(this, publication), scope)
+                }
             }
         } finally {
             if (publication == null) {
@@ -1072,6 +1075,9 @@ internal constructor(
      * @param stopOnUnpublish if true, stops the track after unpublishing the track. Defaults to true.
      */
     fun unpublishTrack(track: Track, stopOnUnpublish: Boolean = true) {
+        // Read before the publication. A full reconnect clears the publications before it replaces the
+        // publisher, so the transceivers of an older publisher aren't stopped on this one.
+        val publisher = engine.currentPublisher()
         val publication = localTrackPublications.firstOrNull { it.track == track }
         if (publication === null) {
             LKLog.d { "this track was never published." }
@@ -1087,17 +1093,17 @@ internal constructor(
         val sid = publication.sid
         trackPublications = trackPublications.toMutableMap().apply { remove(sid) }
 
-        if (engine.connectionState == ConnectionState.CONNECTED) {
-            engine.removeTrack(track.rtcTrack)
-
+        if (publisher != null) {
             // Each publish creates a new transceiver, plus one per backup codec. Removing the
             // track from its sender doesn't release them, so they would otherwise be retained
             // until the connection closes. Stopping them releases the native resources and frees
             // the SDP m-sections for reuse. Limited to video, where this leak is significant.
             if (track is LocalVideoTrack) {
-                engine.stopTransceivers(listOfNotNull(track.transceiver) + track.simulcastTransceivers)
+                engine.removeTrack(publisher, track.rtcTrack, listOfNotNull(track.transceiver) + track.simulcastTransceivers)
                 track.transceiver = null
                 track.clearSimulcastCodecs()
+            } else {
+                engine.removeTrack(publisher, track.rtcTrack)
             }
         }
         if (stopOnUnpublish) {

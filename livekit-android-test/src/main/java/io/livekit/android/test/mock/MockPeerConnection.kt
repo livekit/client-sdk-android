@@ -260,7 +260,7 @@ class MockPeerConnection(
     }
 
     override fun getSenders(): List<RtpSender> {
-        return emptyList()
+        return transceivers.mapNotNull { it.sender }
     }
 
     override fun getReceivers(): List<RtpReceiver> {
@@ -284,7 +284,13 @@ class MockPeerConnection(
         return super.addTrack(track, streamIds)
     }
 
+    /**
+     * The senders passed to [removeTrack], oldest first.
+     */
+    val removedSenders = mutableListOf<RtpSender>()
+
     override fun removeTrack(sender: RtpSender?): Boolean {
+        sender?.let { removedSenders.add(it) }
         return true
     }
 
