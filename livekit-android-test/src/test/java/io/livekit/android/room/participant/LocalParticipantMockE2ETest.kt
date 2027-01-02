@@ -1,5 +1,5 @@
 /*
- * Copyright 2023-2026 LiveKit, Inc.
+ * Copyright 2023-2027 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -24,8 +24,10 @@ import com.google.protobuf.ByteString
 import io.livekit.android.ConnectOptions
 import io.livekit.android.events.ParticipantEvent
 import io.livekit.android.events.RoomEvent
+import io.livekit.android.room.ConnectionState
 import io.livekit.android.room.DefaultsManager
 import io.livekit.android.room.RTCEngine
+import io.livekit.android.room.ReconnectType
 import io.livekit.android.room.Room
 import io.livekit.android.room.RoomException
 import io.livekit.android.room.track.FecProtection
@@ -36,6 +38,7 @@ import io.livekit.android.room.track.LocalVideoTrackOptions
 import io.livekit.android.room.track.ScreenSharePresets
 import io.livekit.android.room.track.Track
 import io.livekit.android.room.track.TrackException
+import io.livekit.android.room.track.TrackPublication
 import io.livekit.android.room.track.VideoCaptureParameter
 import io.livekit.android.room.track.VideoCodec
 import io.livekit.android.room.track.VideoPreset169
@@ -298,6 +301,118 @@ class LocalParticipantMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(s
         room.localParticipant.unpublishTrack(videoTrack)
 
         Mockito.verify(transceiver).stopInternal()
+    }
+
+    private fun unpublishAndVerifyRemoved(videoTrack: LocalVideoTrack) {
+        val peerConnection = getPublisherPeerConnection()
+        val transceiver = peerConnection.transceivers.first()
+        room.localParticipant.unpublishTrack(videoTrack)
+
+        assertEquals(listOf(transceiver.sender), peerConnection.removedSenders)
+        Mockito.verify(transceiver).stopInternal()
+    }
+
+    @Test
+    fun unpublishWhileConnectingRemovesTrack() = runTest {
+        connectSignal()
+        val videoTrack = createLocalTrack()
+        room.localParticipant.publishVideoTrack(videoTrack)
+        assertEquals(ConnectionState.CONNECTING, component.rtcEngine().connectionState)
+
+        unpublishAndVerifyRemoved(videoTrack)
+    }
+
+    @Test
+    fun unpublishWhileDisconnectedRemovesTrack() = runTest {
+        room.setReconnectionType(ReconnectType.FORCE_SOFT_RECONNECT)
+        connect()
+        val videoTrack = createLocalTrack()
+        room.localParticipant.publishVideoTrack(videoTrack)
+
+        // The reconnect waits before its first attempt, and then resumes on the same publisher.
+        disconnectPeerConnection()
+        assertEquals(ConnectionState.DISCONNECTED, component.rtcEngine().connectionState)
+
+        unpublishAndVerifyRemoved(videoTrack)
+    }
+
+    @Test
+    fun unpublishWhileResumingRemovesTrack() = runTest {
+        room.setReconnectionType(ReconnectType.FORCE_SOFT_RECONNECT)
+        connect()
+        val videoTrack = createLocalTrack()
+        room.localParticipant.publishVideoTrack(videoTrack)
+
+        disconnectPeerConnection()
+        // Wait so that the reconnect job properly starts first.
+        testScheduler.advanceTimeBy(1000)
+        assertEquals(ConnectionState.RESUMING, component.rtcEngine().connectionState)
+
+        unpublishAndVerifyRemoved(videoTrack)
+    }
+
+    @Test
+    fun unpublishWhileReconnectingRemovesTrackFromNewPublisher() = runTest {
+        room.setReconnectionType(ReconnectType.FORCE_FULL_RECONNECT)
+        connect()
+
+        disconnectPeerConnection()
+        // Wait so that the reconnect job properly starts first.
+        testScheduler.advanceTimeBy(1000)
+        reconnectWebsocket()
+        val videoTrack = createLocalTrack()
+        room.localParticipant.publishVideoTrack(videoTrack)
+        assertEquals(ConnectionState.RECONNECTING, component.rtcEngine().connectionState)
+
+        unpublishAndVerifyRemoved(videoTrack)
+    }
+
+    @Test
+    fun removeTrackIgnoresReplacedPublisher() = runTest {
+        room.setReconnectionType(ReconnectType.FORCE_FULL_RECONNECT)
+        connect()
+        val videoTrack = createLocalTrack()
+        room.localParticipant.publishVideoTrack(videoTrack)
+        val engine = component.rtcEngine()
+        val oldPublisher = engine.currentPublisher()!!
+        val oldPeerConnection = getPublisherPeerConnection()
+        val oldTransceiver = oldPeerConnection.transceivers.first()
+
+        disconnectPeerConnection()
+        // Wait so that the reconnect job properly starts first.
+        testScheduler.advanceTimeBy(1000)
+        reconnectWebsocket()
+        connectPeerConnection()
+        testScheduler.advanceUntilIdle()
+        val newPeerConnection = getPublisherPeerConnection()
+        assertEquals(1, newPeerConnection.transceivers.size)
+
+        // An unpublish that started before the reconnect reaches the engine after the republish.
+        engine.removeTrack(oldPublisher, videoTrack.rtcTrack, listOf(oldTransceiver))
+
+        Mockito.verify(oldTransceiver, Mockito.never()).stopInternal()
+        assertTrue(oldPeerConnection.removedSenders.isEmpty())
+        assertTrue(newPeerConnection.removedSenders.isEmpty())
+    }
+
+    @Test
+    fun unpublishInPublishListenerSkipsPublishedEvent() = runTest {
+        connect()
+        val videoTrack = createLocalTrack()
+        val eventCollector = EventCollector(room.events, coroutineRule.scope)
+        room.localParticipant.publishVideoTrack(
+            track = videoTrack,
+            publishListener = object : LocalParticipant.PublishListener {
+                override fun onPublishSuccess(publication: TrackPublication) {
+                    room.localParticipant.unpublishTrack(videoTrack)
+                }
+            },
+        )
+
+        // The sender is gone by now, so setting up encryption for a published track would throw.
+        val events = eventCollector.stopCollecting()
+        assertTrue(events.any { it is RoomEvent.TrackUnpublished })
+        assertFalse(events.any { it is RoomEvent.TrackPublished })
     }
 
     @Test

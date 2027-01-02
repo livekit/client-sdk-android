@@ -1,5 +1,5 @@
 /*
- * Copyright 2023-2026 LiveKit, Inc.
+ * Copyright 2023-2027 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -33,7 +33,9 @@ object MockRtpTransceiver {
             MediaStreamTrack.VIDEO_TRACK_KIND -> MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO
             else -> throw IllegalStateException("illegal kind: ${track.kind()}")
         }
-        return create(mediaType, init)
+        return create(mediaType, init).also { transceiver ->
+            transceiver.sender?.let { sender -> Mockito.`when`(sender.track()).then { track } }
+        }
     }
 
     fun create(
@@ -88,6 +90,8 @@ object MockRtpTransceiver {
         Mockito.`when`(replacement.mid).then { mid }
         if (sender != null) {
             val newSender = MockRtpSender.create(id = sender.id(), encodings = sender.parameters.encodings)
+            val track = sender.track()
+            Mockito.`when`(newSender.track()).then { track }
             Mockito.`when`(replacement.sender).then { newSender }
         }
         if (receiver != null) {

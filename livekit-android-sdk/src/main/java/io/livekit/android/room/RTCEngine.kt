@@ -1,5 +1,5 @@
 /*
- * Copyright 2023-2026 LiveKit, Inc.
+ * Copyright 2023-2027 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -1886,26 +1886,28 @@ internal constructor(
         transport?.publisher?.registerTrackBitrateInfo(cid, trackBitrateInfo)
     }
 
-    internal fun removeTrack(rtcTrack: MediaStreamTrack) {
-        runBlocking {
-            transport?.publisher?.withPeerConnection {
-                val senders = this.senders
-                for (sender in senders) {
-                    val t = sender.track() ?: continue
-                    if (t.id() == rtcTrack.id()) {
-                        this@withPeerConnection.removeTrack(sender)
-                    }
-                }
-            }
-        }
-    }
+    /**
+     * The current publisher, to pass to [removeTrack]. A full reconnect replaces it.
+     */
+    internal fun currentPublisher(): PeerConnectionTransport? = transport?.publisher
 
-    internal fun stopTransceivers(transceivers: List<RtpTransceiver>) {
-        if (transceivers.isEmpty()) {
-            return
-        }
+    /**
+     * Stops sending [rtcTrack] on [publisher], and stops the [transceivers] it was sent on.
+     *
+     * Does nothing once [publisher] is closed, as its senders and transceivers are disposed then.
+     */
+    internal fun removeTrack(
+        publisher: PeerConnectionTransport,
+        rtcTrack: MediaStreamTrack,
+        transceivers: List<RtpTransceiver> = emptyList(),
+    ) {
         runBlocking {
-            transport?.publisher?.withPeerConnection {
+            publisher.withPeerConnection {
+                if (!rtcTrack.isDisposed) {
+                    val trackId = rtcTrack.id()
+                    senders.filter { it.track()?.id() == trackId }
+                        .forEach { removeTrack(it) }
+                }
                 for (transceiver in transceivers) {
                     if (!transceiver.isStopped) {
                         transceiver.stopInternal()
